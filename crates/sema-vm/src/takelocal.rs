@@ -17,9 +17,6 @@
 //!   slots already taken by the partially-executed body.
 //! - `do` loops: the back-edge re-reads loop-variable slots stored in a
 //!   *previous* iteration, which a straight-line liveness walk cannot see.
-//! - self-frame-reuse (`SelfTailCall` via `VarResolution::SelfFn`): the frame
-//!   restarts at pc 0 with only the params rebound, so "after the call" is not
-//!   the end of the slot's life.
 //! - any form outside the core allowlist (modules, macros, eval/load, LLM
 //!   constructors, ...): these lower to runtime calls whose evaluation order
 //!   is not worth modeling — they never appear in hot lambdas.
@@ -41,6 +38,22 @@
 //! union of "continues" and "jumps out" is the accumulated set). Kills
 //! (binding stores) are ignored — that only over-approximates liveness, which
 //! is sound.
+//!
+//! Self-tail-calls (`SelfTailCall` via `VarResolution::SelfFn`, emitted for
+//! named `let` loops and self-recursive internal defines) need no special
+//! case. The VM evaluates every argument onto the stack before it rebinds any
+//! param, then rebinds every param and restarts the frame at pc 0
+//! (`VM::self_tail_call`). So, like any tail call, nothing in this frame is
+//! read after the call:
+//!
+//! - Param slots are overwritten before the next iteration can read them.
+//! - Non-param slots (let, letrec, and define slots) are stored before they
+//!   are read on every path through the body. A read before the store would
+//!   see nil in a fresh frame; a taken slot also reads nil, so a take cannot
+//!   change what such a read observes relative to a fresh call.
+//!
+//! This is what lets `(let loop ((acc {}) ...) (loop (assoc acc k v) ...))`
+//! update its accumulator in place instead of copying it on every iteration.
 
 use std::collections::HashSet;
 
@@ -99,14 +112,9 @@ impl PreScan {
             return;
         }
         match e {
-            Expr::Const(_) | Expr::Quote(_) => {}
-            Expr::Var(vr) => {
-                // A self-recursive operator means the frame is reused in place
-                // (SelfTailCall) — bail on the whole function.
-                if matches!(vr.resolution, VarResolution::SelfFn) {
-                    self.bail = true;
-                }
-            }
+            // A self-recursive operator (SelfFn) is a tail call that reuses the
+            // frame; it needs no opt-out (module docs).
+            Expr::Const(_) | Expr::Quote(_) | Expr::Var(_) => {}
             Expr::Set(vr, val) => {
                 if let VarResolution::Local { slot } = vr.resolution {
                     self.disqualified.insert(slot);

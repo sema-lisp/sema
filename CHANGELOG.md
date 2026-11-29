@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- `assoc`, `dissoc`, and the other in-place map updates no longer copy the
+  whole map on each iteration of a named `let` loop or a self-recursive
+  internal `define`. Before, a loop such as
+  `(let loop ((i 0) (acc {})) (if (= i n) acc (loop (+ i 1) (assoc acc k i))))`
+  took quadratic time: 16,000 inserts took 1.1 s and 200,000 took about 4
+  minutes. The cause was that the compiler's last-use analysis (`TakeLocal`)
+  skipped every function containing a self-tail-call, so the loop variable
+  kept a second reference to the map and the uniqueness check in `assoc`
+  always failed. The analysis now covers self-tail-calls, and 16,000 inserts
+  take 12 ms. `do` loops and `set!` targets still copy.
+
 ## 2.0.1
 
 ### Errors

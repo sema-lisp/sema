@@ -3254,6 +3254,21 @@ eval_tests! {
     take_local_dissoc: "((fn (m) (dissoc m :a)) {:a 1 :b 2})" => common::eval("{:b 2}"),
     // Only the last use moves; the earlier get still sees the value.
     take_local_earlier_read_intact: "((fn (m) (list (get m :a) (assoc m :z 9))) {:a 7})" => common::eval("'(7 {:a 7 :z 9})"),
+    // Named-let loops (SelfTailCall) move the accumulator through the loop
+    // args, so assoc updates it in place on each iteration.
+    take_local_named_let_assoc: "(let loop ((i 0) (acc {})) (if (= i 3) acc (loop (+ i 1) (assoc acc i (* i 10)))))" => common::eval("{0 0 1 10 2 20}"),
+    // A snapshot that escapes mid-loop keeps its value: later in-place steps
+    // see a shared map and take the clone path.
+    take_local_named_let_escaped_snapshot: "(define keep nil) (define r (let loop ((i 1) (acc {})) (if (> i 3) acc (begin (when (= i 2) (set! keep acc)) (loop (+ i 1) (assoc acc i 1)))))) (list keep r)" => common::eval("'({1 1} {1 1 2 1 3 1})"),
+    // Two reads of the same slot in the loop args: the earlier read still
+    // sees the map after the later read moves it.
+    take_local_named_let_two_reads_in_args: "(let loop ((n 2) (m {:a 1})) (if (= n 0) m (loop (- n 1) (assoc m :c (count m)))))" => common::eval("{:a 1 :c 2}"),
+    // Non-param slots (an inner let) are stored again on every iteration.
+    take_local_named_let_inner_let: "(let loop ((i 0) (acc '())) (let ((x (* i 2))) (if (= i 3) (reverse acc) (loop (+ i 1) (cons x acc)))))" => common::eval("'(0 2 4)"),
+    // A loop slot captured by a closure is never moved.
+    take_local_named_let_captured_slot: "(let loop ((i 0) (fs '())) (if (= i 3) (map (fn (f) (f)) fs) (let ((v (* i i))) (loop (+ i 1) (cons (fn () v) fs)))))" => common::eval("'(4 1 0)"),
+    // Self-recursive internal defines use the same SelfTailCall path.
+    take_local_inner_define_self_tail: "((fn () (define (go i acc) (if (= i 3) acc (go (+ i 1) (assoc acc i i)))) (go 0 {})))" => common::eval("{0 0 1 1 2 2}"),
 }
 
 // ============================================================

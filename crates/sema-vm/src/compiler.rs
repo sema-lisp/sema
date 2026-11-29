@@ -2628,15 +2628,23 @@ mod tests {
     }
 
     #[test]
-    fn test_no_take_in_named_let_loop() {
-        let result = compile_str("(let loop ((n 5) (m {})) (if (= n 0) m (loop (- n 1) m)))");
-        for f in &result.functions {
-            let ops = extract_ops(&f.chunk);
-            assert!(
-                !ops.contains(&Op::TakeLocal),
-                "SelfFn loop frame is reused — no takes: {ops:?}"
-            );
-        }
+    fn test_take_in_named_let_loop() {
+        // SelfTailCall evaluates all args before it rebinds the params, so the
+        // accumulator's read in the loop args is its last use in this
+        // iteration and is a move.
+        let result =
+            compile_str("(let loop ((n 5) (m {})) (if (= n 0) m (loop (- n 1) (assoc m n n))))");
+        let ops = result
+            .functions
+            .iter()
+            .map(|f| extract_ops(&f.chunk))
+            .find(|ops| ops.contains(&Op::SelfTailCall))
+            .expect("the loop function should emit SelfTailCall");
+        assert_eq!(
+            ops.iter().filter(|&&op| op == Op::TakeLocal).count(),
+            3,
+            "m in the exit arm, n and m in the loop args are moves: {ops:?}"
+        );
     }
 
     #[test]

@@ -11,6 +11,12 @@
         { "key": "Access-Control-Allow-Origin", "value": "*" },
         { "key": "Cache-Control", "value": "public, max-age=300, s-maxage=3600" }
       ]
+    },
+    {
+      "source": "/fonts/:file*",
+      "headers": [
+        { "key": "Cache-Control", "value": "public, max-age=2592000" }
+      ]
     }
   ],
   "redirects": [
@@ -39,6 +45,31 @@
       "source": "/install.ps1",
       "destination": "https://github.com/sema-lisp/sema/releases/latest/download/sema-lang-installer.ps1",
       "statusCode": 302
+    },
+    {
+      "source": "/:page(cli|dap|editors|embedding|embedding-js|for-agents|formatter|lsp|mcp|migrating-to-2|notebook|packages|quickstart|shell-completions)",
+      "destination": "/docs/:page",
+      "permanent": true
+    },
+    {
+      "source": "/:section(internals|language|llm|stdlib|tutorial|web)/:path*",
+      "destination": "/docs/:section/:path*",
+      "permanent": true
+    },
+    {
+      "source": "/docs/:module(archive|bytevectors|concurrency|context|crypto|csv|datetime|diff|file-io|git|http-json|kv-store|lists|maps|markup|math|mutable|pdf|pio|playground|predicates|process|records|reflect|regex|secret|serial|sqlite|streams|strings|system|terminal|text-processing|toml|typed-arrays|vectors|web-server)",
+      "destination": "/docs/stdlib/:module",
+      "permanent": true
+    },
+    {
+      "source": "/docs/getting-started",
+      "destination": "/docs/",
+      "permanent": true
+    },
+    {
+      "source": "/docs/internals",
+      "destination": "/docs/internals/architecture",
+      "permanent": true
     }
   ]
 }

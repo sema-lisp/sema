@@ -142,6 +142,26 @@ fn validate_rejects_alias_colliding_with_another_entrys_name() {
 }
 
 #[test]
+fn validate_rejects_alias_shadowed_by_an_entry_in_another_module() {
+    let aliased = parse_entry(
+        &p(),
+        "---\nname: \"string/to-number\"\naliases: [\"string->number\"]\n---\nParse.\n",
+        "strings",
+        false,
+    )
+    .unwrap();
+    let standalone = parse_entry(
+        &p(),
+        "---\nname: \"string->number\"\n---\nParse.\n",
+        "math",
+        false,
+    )
+    .unwrap();
+    let msg = format!("{}", validate(&[aliased, standalone], false).unwrap_err());
+    assert!(msg.contains("string->number"), "{msg}");
+}
+
+#[test]
 fn signature_only_body_derives_summary_from_the_signature() {
     // A body that is ONLY a signature block (no prose) must still get a non-empty
     // summary (else it would fail the strict gate despite being documented).

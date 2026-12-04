@@ -2,10 +2,9 @@
 name: "string/to-number"
 module: "strings"
 section: "Type Conversions"
-aliases: ["string->number"]
 params: [{ name: s, type: string }, { name: radix, type: int, optional: true, doc: "2, 8, 10, or 16" }]
 returns: "number"
-see_also: ["string/number?", "string->float", "number/to-string"]
+see_also: ["string->number", "string/number?", "string->float", "number/to-string"]
 ---
 
 Parse a string as a number. With no radix, it uses the reader's rules for integers, floats, exponents (`1e3`), rationals (`1/2`), and bignums. The optional radix accepts 2, 8, 10, or 16 for integer input. Surrounding whitespace is ignored. Returns `#f` when the text is not a number.

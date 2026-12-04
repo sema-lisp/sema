@@ -183,25 +183,21 @@ mod tests {
     #[test]
     fn aliases_share_same_rc_entry() {
         let docs = BuiltinDocs::load();
-        // Find an entry that has at least one alias.
-        let mut found = false;
-        let by_name: Vec<(&String, &Rc<DocEntry>)> = docs.by_name.iter().collect();
-        for (name, entry) in &by_name {
-            if !entry.aliases.is_empty() {
-                // The canonical name and its first alias must point to the same Rc.
-                let alias = &entry.aliases[0];
+        let mut checked = 0;
+        for entry in &sema_docs::builtin_index().entries {
+            for alias in &entry.aliases {
+                let name = &entry.name;
                 let canonical = docs.get(name).expect("canonical name");
                 let alias_entry = docs.get(alias).expect("alias name");
                 assert!(
                     Rc::ptr_eq(canonical, alias_entry),
                     "alias `{alias}` and canonical `{name}` should share the same Rc<DocEntry>"
                 );
-                found = true;
-                break;
+                checked += 1;
             }
         }
         assert!(
-            found,
+            checked > 0,
             "expected at least one entry with an alias in the doc index"
         );
     }

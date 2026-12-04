@@ -319,6 +319,7 @@ pub fn load(stdlib_dir: &Path, special_forms_dir: &Path) -> Result<Vec<DocEntry>
 /// summaries — these become hard errors under `strict` (the coverage gate).
 pub fn validate(entries: &[DocEntry], strict: bool) -> Result<Vec<String>> {
     let mut seen: HashSet<(String, String)> = HashSet::new();
+    let canonical: HashSet<&str> = entries.iter().map(|e| e.name.as_str()).collect();
     let mut errors = Vec::new();
     let mut warnings = Vec::new();
     for e in entries {
@@ -326,6 +327,14 @@ pub fn validate(entries: &[DocEntry], strict: bool) -> Result<Vec<String>> {
             let key = (e.module.clone(), n.clone());
             if !seen.insert(key) {
                 errors.push(format!("duplicate doc name `{n}` in module `{}`", e.module));
+            }
+        }
+        for alias in &e.aliases {
+            if canonical.contains(alias.as_str()) {
+                errors.push(format!(
+                    "alias `{alias}` of `{}` ({}) is also an entry name, so lookups never reach the alias",
+                    e.name, e.module
+                ));
             }
         }
         if e.summary.trim().is_empty() {

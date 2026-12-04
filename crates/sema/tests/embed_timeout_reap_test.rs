@@ -20,7 +20,7 @@ use sema_llm::builtins::{register_test_provider, reset_runtime_state};
 use sema_llm::fake::FakeProvider;
 use serial_test::serial;
 
-/// (a) The embed-under-otel repro: an `llm/embed` whose provider sleeps 300 ms,
+/// (a) The embed-under-otel repro: an `llm/embed` whose provider sleeps 2 s,
 /// explicitly cancelled after 50 ms, caught. Must return `:caught` AND leave
 /// no stranded span-owning task behind (so the process exits cleanly — a teardown
 /// abort would crash this very test binary). Run 3× to shake out flakiness.
@@ -32,7 +32,7 @@ fn explicitly_cancelled_embed_under_otel_does_not_abort_at_teardown() {
 
         let fake = FakeProvider::builder("fake")
             .model("fake-embed")
-            .embed_delay(300)
+            .embed_delay(2000)
             .embed_with_tokens(vec![vec![0.1, 0.2, 0.3]], 5)
             .build();
 
@@ -64,7 +64,7 @@ fn explicitly_cancelled_embed_under_otel_does_not_abort_at_teardown() {
 }
 
 /// (b) Keyless/deterministic task-count proof: explicitly cancelling an in-flight
-/// `llm/io-sleep-once` after 50 ms (against 300 ms of work) must
+/// `llm/io-sleep-once` after 50 ms (against 1 s of work) must
 /// leave the thread-local scheduler holding ZERO tasks — direct evidence the
 /// stranded `AwaitIo` task was reaped.
 #[test]
@@ -73,7 +73,7 @@ fn explicitly_cancelled_io_task_is_reaped() {
     let interp = Interpreter::new();
 
     let program = r#"
-        (define p (async/spawn (fn () (llm/io-sleep-once 0 300))))
+        (define p (async/spawn (fn () (llm/io-sleep-once 0 1000))))
         (async/spawn (fn () (async/sleep 50) (async/cancel p)))
         (try (async/await p) (catch e :caught))
     "#;

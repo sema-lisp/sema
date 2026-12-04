@@ -240,7 +240,7 @@ fn sema_stream_rate_pacing_uses_a_structural_timer() {
               {:complete (fn (request) (:content (first (:messages request))))
                :default-model "sema-model"})
             (let ((out (channel/new 2)))
-              (llm/with-rate-limit 10.0
+              (llm/with-rate-limit 2.0
                 (fn ()
                   (llm/stream "first" (fn (_chunk) nil))
                   (async/spawn (fn () (sleep 10) (channel/send out "sibling")))

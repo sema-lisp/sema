@@ -95,7 +95,7 @@ fn root_rate_limit_pacing_parks_while_a_sibling_runs() {
         .eval_str_compiled(
             r#"
             (let ((out (channel/new 2)))
-              (llm/with-rate-limit 10.0
+              (llm/with-rate-limit 2.0
                 (fn ()
                   (llm/complete "first")
                   (async/spawn (fn () (sleep 10) (channel/send out "sibling")))
@@ -486,7 +486,7 @@ fn sema_provider_rate_pacing_uses_a_structural_timer() {
                            (:content (first (:messages request))))
                :default-model "sema-model"})
             (let ((out (channel/new 2)))
-              (llm/with-rate-limit 10.0
+              (llm/with-rate-limit 2.0
                 (fn ()
                   (llm/complete "first")
                   (async/spawn (fn () (sleep 10) (channel/send out "sibling")))

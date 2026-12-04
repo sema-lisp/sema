@@ -1,12 +1,13 @@
 import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { defineConfig } from 'vitepress'
+import { defineConfig, type HeadConfig } from 'vitepress'
 // Vendored copy of the canonical grammar in sema-lisp/vscode-sema (syntaxes/sema.tmLanguage.json)
 import semaLang from './sema.tmLanguage.json'
 // Brand syntax theme — matches the hand-coded snippets + playground palette
 // (gold keywords, green strings, orange numbers, cyan :keywords, dim parens).
 import semaCodeTheme from './sema-code-theme.json'
-import { SITE, OG_WIDTH, OG_HEIGHT, OG_EXT, ogSlug } from './og.shared.mjs'
+import { SITE, OG_WIDTH, OG_HEIGHT, OG_EXT, ogSlug, categoryFor } from './og.shared.mjs'
 // Auto-generates /llms.txt (index) and /llms-full.txt (all docs) at build time,
 // so they never go stale. Replaces the old hand-maintained public/llms*.txt.
 import llmstxt from 'vitepress-plugin-llms'
@@ -33,6 +34,108 @@ function semaVersion(): string {
   }
 }
 
+const SEMA_VERSION = semaVersion()
+const ORGANIZATION = { '@type': 'Organization', '@id': `${SITE}/#organization`, name: 'Sema', url: `${SITE}/` }
+const DESCRIPTION_MIN = 110
+const DESCRIPTION_MAX = 160
+
+function sectionTitle(relativePath: string): string | undefined {
+  if (!relativePath.startsWith('docs/') || relativePath.endsWith('/index.md')) return undefined
+  if (relativePath.startsWith('docs/web/')) return 'Sema Web'
+  const category = categoryFor(relativePath)
+  return category === 'Documentation' ? undefined : `Sema ${category}`
+}
+
+function plainText(markdown: string): string {
+  return markdown
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\*\*|__|`/g, '')
+    .replace(/(^|\W)[*_]([^*_]+)[*_](?=\W|$)/g, '$1$2')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+function leadParagraphs(markdown: string): string[] {
+  const paragraphs: string[] = []
+  let current: string[] = []
+  let fence = ''
+  let containerDepth = 0
+  let rawBlock = ''
+  const flush = () => {
+    if (current.length) paragraphs.push(plainText(current.join(' ')))
+    current = []
+  }
+  for (const line of markdown.replace(/^---\n[\s\S]*?\n---\n/, '').split('\n')) {
+    const trimmed = line.trim()
+    if (rawBlock) {
+      if (trimmed.includes(`</${rawBlock}>`)) rawBlock = ''
+      continue
+    }
+    if (fence) {
+      if (trimmed.startsWith(fence)) fence = ''
+      continue
+    }
+    const fenceOpen = trimmed.match(/^(`{3,}|~{3,})/)
+    if (fenceOpen) {
+      flush()
+      fence = fenceOpen[1]
+      continue
+    }
+    if (/^:::+\s*\S/.test(trimmed)) {
+      flush()
+      containerDepth++
+      continue
+    }
+    if (/^:::+\s*$/.test(trimmed)) {
+      containerDepth = Math.max(0, containerDepth - 1)
+      continue
+    }
+    if (containerDepth) continue
+    const rawOpen = trimmed.match(/^<(script|style)\b/)
+    if (rawOpen) {
+      flush()
+      if (!trimmed.includes(`</${rawOpen[1]}>`)) rawBlock = rawOpen[1]
+      continue
+    }
+    if (!trimmed) {
+      flush()
+      continue
+    }
+    if (/^#{2,}\s/.test(trimmed)) break
+    if (/^(#|<|\||>|[-*+] |\d+\. |\[\[toc\]\])/i.test(trimmed)) {
+      flush()
+      continue
+    }
+    current.push(trimmed)
+  }
+  flush()
+  return paragraphs.filter(Boolean)
+}
+
+function clampDescription(text: string): string {
+  if (text.length <= DESCRIPTION_MAX) return text
+  let result = ''
+  for (const sentence of text.split(/(?<=[.!?])\s+/)) {
+    const next = result ? `${result} ${sentence}` : sentence
+    if (next.length > DESCRIPTION_MAX) break
+    result = next
+  }
+  if (result) return result
+  const cut = text.slice(0, DESCRIPTION_MAX - 1)
+  return `${cut.slice(0, cut.lastIndexOf(' '))}…`
+}
+
+function derivedDescription(markdown: string): string | undefined {
+  let text = ''
+  for (const paragraph of leadParagraphs(markdown).slice(0, 2)) {
+    text = text ? `${text} ${paragraph}` : paragraph
+    if (text.length >= DESCRIPTION_MIN) break
+  }
+  return text.length >= 40 ? clampDescription(text) : undefined
+}
+
 export default defineConfig({
   title: 'Sema',
   description: 'A Lisp with first-class LLM primitives, implemented in Rust.',
@@ -57,7 +160,7 @@ export default defineConfig({
   vite: {
     // Inlined at build time so the hero version cannot go stale. Not themeConfig:
     // that type rejects unknown keys.
-    define: { __SEMA_VERSION__: JSON.stringify(semaVersion()) },
+    define: { __SEMA_VERSION__: JSON.stringify(SEMA_VERSION) },
     server: { fs: { allow: ['../..'] } },
     plugins: [
       llmstxt({
@@ -88,7 +191,9 @@ export default defineConfig({
   },
 
   head: [
+    ['link', { rel: 'icon', href: '/favicon.ico', sizes: '32x32' }],
     ['link', { rel: 'icon', type: 'image/svg+xml', href: '/favicon.svg' }],
+    ['link', { rel: 'apple-touch-icon', href: '/apple-touch-icon.png' }],
     ['link', { rel: 'alternate', type: 'text/plain', href: '/llms.txt', title: 'LLM-friendly documentation index' }],
     ['link', { rel: 'ai-catalog', type: 'application/ai-catalog+json', href: '/.well-known/ai-catalog.json' }],
     ['meta', { property: 'og:type', content: 'website' }],
@@ -105,15 +210,14 @@ export default defineConfig({
     ['meta', { name: 'twitter:title', content: 'Sema — Agent-native Lisp for LLM Workflows' }],
     ['meta', { name: 'twitter:description', content: 'A Scheme-like Lisp where prompts are s-expressions, conversations are persistent data structures, and LLM calls are just another form of evaluation.' }],
     ['meta', { name: 'theme-color', content: '#c8a855' }],
-    ['link', { rel: 'preconnect', href: 'https://fonts.googleapis.com' }],
-    ['link', { rel: 'preconnect', href: 'https://fonts.gstatic.com', crossorigin: '' }],
-    ['link', { href: 'https://fonts.googleapis.com/css2?family=Cormorant:ital,wght@0,300;0,400;0,500;0,600;1,400&family=Inter:wght@300;400;500;600&family=JetBrains+Mono:wght@400;500&display=swap', rel: 'stylesheet' }],
+    ['link', { rel: 'preload', href: '/fonts/cormorant-normal.woff2', as: 'font', type: 'font/woff2', crossorigin: '' }],
+    ['link', { rel: 'preload', href: '/fonts/jetbrains-mono-normal.woff2', as: 'font', type: 'font/woff2', crossorigin: '' }],
     ['script', { src: 'https://analytics.ahrefs.com/analytics.js', 'data-key': 'qIVZDGpfYQL6+4W26miIww', async: '' }],
   ],
 
 
   themeConfig: {
-    logo: { src: '/logo.svg', alt: 'Sema' },
+    logo: { src: '/logo.svg', alt: 'Sema', width: 67, height: 24 },
     siteTitle: false,
 
     nav: [
@@ -388,6 +492,18 @@ export default defineConfig({
 
   srcExclude: ['**/node_modules/**'],
 
+  transformPageData(pageData, { siteConfig }) {
+    const suffix = sectionTitle(pageData.relativePath)
+    if (suffix && pageData.frontmatter.titleTemplate === undefined) {
+      pageData.titleTemplate = `:title | ${suffix}`
+    }
+    if (!pageData.frontmatter.description) {
+      const source = readFileSync(join(siteConfig.srcDir, pageData.filePath), 'utf8')
+      const description = derivedDescription(source)
+      if (description) pageData.description = description
+    }
+  },
+
   // Per-page OpenGraph: point each page at its generated card
   // (public/og/<slug>.<ext>) and its canonical URL, replacing the global
   // defaults declared in `head`. Images are produced by scripts/generate-og.mjs.
@@ -431,13 +547,53 @@ export default defineConfig({
       if (tag === 'link' && attrs?.rel === 'canonical') head.splice(i, 1)
       else if (tag === 'meta' && key in override) head.splice(i, 1)
     }
-    const added: [string, Record<string, string>][] = []
+    const added: HeadConfig[] = []
     for (const [key, content] of Object.entries(override)) {
       const attr = key.startsWith('twitter:') ? 'name' : 'property'
       added.push(['meta', { [attr]: key, content }])
     }
     // Explicit canonical so the clean URL is the one search engines consolidate to.
     added.push(['link', { rel: 'canonical', href: url }])
+
+    let structuredData: object | undefined
+    if (rel === 'index.md') {
+      structuredData = {
+        '@context': 'https://schema.org',
+        '@graph': [
+          { ...ORGANIZATION, logo: `${SITE}/avatar.png`, sameAs: ['https://github.com/sema-lisp'] },
+          { '@type': 'WebSite', '@id': `${SITE}/#website`, name: 'Sema', url: `${SITE}/`, publisher: { '@id': ORGANIZATION['@id'] } },
+          {
+            '@type': 'SoftwareApplication',
+            name: 'Sema',
+            url: `${SITE}/`,
+            description,
+            applicationCategory: 'DeveloperApplication',
+            operatingSystem: 'macOS, Linux, Windows',
+            ...(SEMA_VERSION && { softwareVersion: SEMA_VERSION }),
+            license: 'https://opensource.org/license/mit',
+            downloadUrl: 'https://github.com/sema-lisp/sema/releases/latest',
+            offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+            publisher: { '@id': ORGANIZATION['@id'] },
+          },
+        ],
+      }
+    } else if (rel.startsWith('docs/')) {
+      structuredData = {
+        '@context': 'https://schema.org',
+        '@type': 'TechArticle',
+        headline: title,
+        description,
+        url,
+        mainEntityOfPage: url,
+        image: img,
+        inLanguage: 'en',
+        isPartOf: { '@type': 'WebSite', '@id': `${SITE}/#website`, name: 'Sema', url: `${SITE}/` },
+        publisher: ORGANIZATION,
+      }
+    }
+    if (structuredData) {
+      added.push(['script', { type: 'application/ld+json' }, JSON.stringify(structuredData).replace(/</g, '\\u003c')])
+    }
     return added
   },
 

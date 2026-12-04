@@ -1,3 +1,6 @@
+---
+description: "SIP markup in Sema Web: hiccup-style vectors for HTML with attributes, styles, event handlers and modifiers, fragments, conditionals and keyed lists."
+---
 # SIP Markup
 
 SIP (Sema Interface Primitives) is a declarative format for describing DOM structures using Sema vectors. It follows the hiccup convention: each element is a vector of `[tag, attrs?, ...children]`.

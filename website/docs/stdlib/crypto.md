@@ -1,4 +1,5 @@
 ---
+description: "Sema crypto and encoding functions: uuid/v4, base64/encode and base64/decode for strings and bytes, and hash/sha256, hash/md5 and hash/hmac-sha256."
 outline: [2, 3]
 ---
 

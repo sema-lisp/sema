@@ -1,4 +1,5 @@
 ---
+description: "Concurrency in Sema: spawn tasks with async, wait on them with await, sleep and yield, pass messages over channels, and build a producer-consumer pipeline."
 outline: [2, 3]
 ---
 

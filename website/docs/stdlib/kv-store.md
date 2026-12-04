@@ -1,4 +1,5 @@
 ---
+description: "Persistent JSON-backed key-value store in Sema: kv/open, kv/get, kv/set, kv/delete and kv/keys, flushed to disk on every write, with usage examples."
 outline: [2, 3]
 ---
 

@@ -1,4 +1,5 @@
 ---
+description: "Child processes in Sema with streaming I/O: proc/spawn, proc/read-stdout, proc/write-stdin and proc/wait, terminal handover, and PTYs with pty/spawn."
 outline: [2, 3]
 ---
 

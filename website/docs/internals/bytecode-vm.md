@@ -1,3 +1,6 @@
+---
+description: "Inside the Sema bytecode VM: lowering to CoreExpr, slot and upvalue resolution, compilation to chunks, the opcode set, inline intrinsics and async tasks."
+---
 # Bytecode VM
 
 ::: tip The Evaluator

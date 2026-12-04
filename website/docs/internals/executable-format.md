@@ -1,4 +1,5 @@
 ---
+description: "How sema build makes standalone executables: the VFS archive and trailer, ELF append, Mach-O section and Windows PE resource injection, cross-compilation."
 outline: [2, 3]
 ---
 

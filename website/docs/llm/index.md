@@ -1,4 +1,5 @@
 ---
+description: "LLM primitives in Sema: set provider API keys, then use completions, prompts, conversations, tools, agents, embeddings, caching, budgets and tracing."
 outline: [2, 3]
 ---
 

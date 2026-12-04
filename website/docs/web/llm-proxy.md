@@ -1,3 +1,6 @@
+---
+description: "LLM proxy for Sema Web that keeps API keys out of the browser: Vercel, Netlify, Cloudflare and Node adapters, auth, rate limiting, SSE streaming."
+---
 # LLM Proxy
 
 The `@sema-lang/llm-proxy` package is a server-side proxy that sits between Sema Web in the browser and LLM providers. It holds your API keys, translates requests into provider-native formats, and streams responses back.

@@ -1,4 +1,5 @@
 ---
+description: Install Sema with the install script, Homebrew or cargo, then run the REPL, scripts and one-line evals, and try LLM calls and conversations.
 outline: [2, 3]
 ---
 

@@ -1,4 +1,5 @@
 ---
+description: "Sema basic syntax tutorial for Lisp newcomers: S-expressions and prefix notation, comments, basic types, define and let bindings, lists, vectors and maps."
 outline: [2, 3]
 ---
 

@@ -1,4 +1,5 @@
 ---
+description: "Build a bytecode virtual machine in about 80 lines of Sema: a stack machine, a compiler from s-expressions to instructions, jumps and a dispatch loop."
 outline: [2, 3]
 ---
 

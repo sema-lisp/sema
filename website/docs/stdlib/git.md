@@ -1,4 +1,5 @@
 ---
+description: "Read-only git helpers in Sema: git/root, git/current-branch, git/status, git/changed-files, git/diff and git/recent-files, which never modify the repo."
 outline: [2, 3]
 ---
 

@@ -1,4 +1,5 @@
 ---
+description: "Format Sema code with sema fmt: check mode for CI, diffs, line width and indent options, sema.toml settings, comment preservation and decorative alignment."
 outline: [2, 3]
 ---
 

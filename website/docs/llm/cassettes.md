@@ -1,4 +1,5 @@
 ---
+description: "Record LLM calls to a JSONL cassette and replay them offline in Sema: auto, replay and record modes, agents, streaming, and CI tests without keys."
 outline: [2, 3]
 ---
 

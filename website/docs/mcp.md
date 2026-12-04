@@ -1,4 +1,5 @@
 ---
+description: Run the built-in Sema MCP server in Claude Code, Cursor, Codex or VS Code, expose sandboxed custom Lisp tools, and call external MCP servers.
 outline: [2, 3]
 ---
 

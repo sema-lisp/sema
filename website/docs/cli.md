@@ -1,4 +1,5 @@
 ---
+description: "Sema CLI reference: all flags and subcommands, including eval, compile, build, fmt, notebook, pkg, lsp, dap and mcp, with sandbox options."
 outline: [2, 3]
 ---
 

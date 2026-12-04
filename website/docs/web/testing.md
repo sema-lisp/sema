@@ -1,3 +1,6 @@
+---
+description: "Test Sema Web components in Vitest with jsdom: renderSema mounts a component, simulates clicks, reads the DOM, and checks errors and leaks after unmount."
+---
 # Testing Components
 
 Sema Web components are Sema functions that produce SIP markup, mounted into the

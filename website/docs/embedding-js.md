@@ -1,4 +1,5 @@
 ---
+description: "Embed Sema in JavaScript via WebAssembly with @sema-lang/sema-wasm: evaluate code, register JS functions, sandbox it, and persist a virtual filesystem."
 outline: [2, 3]
 ---
 

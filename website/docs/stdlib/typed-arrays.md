@@ -1,4 +1,5 @@
 ---
+description: "Sema typed arrays: f64-array and i64-array store unboxed numbers in flat memory, with make, range, ref, set!, sum, dot, map and fold for numeric workloads."
 outline: [2, 3]
 ---
 

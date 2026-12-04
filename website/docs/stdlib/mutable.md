@@ -1,4 +1,5 @@
 ---
+description: "Sema mutable containers: mutable-array and mutable-cell for hot loops and in-place stats where copy-on-write is too slow, with push!, get and set!."
 outline: [2, 3]
 ---
 

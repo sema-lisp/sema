@@ -1,4 +1,5 @@
 ---
+description: "Sema string functions: string/split, string/join, string/trim, string/replace, string/pad-left, slicing, case conversion, Unicode and characters."
 outline: [2, 3]
 ---
 

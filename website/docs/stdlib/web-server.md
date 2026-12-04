@@ -1,4 +1,5 @@
 ---
+description: "HTTP servers in Sema with http/serve and http/router: path parameters, response helpers, static files, middleware, SSE streaming and WebSockets."
 outline: [2, 3]
 ---
 

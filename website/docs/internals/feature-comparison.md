@@ -1,4 +1,5 @@
 ---
+description: "Sema compared with Janet, Racket, Clojure, Fennel, Guile and SBCL: executables, WASM, embedding, standard library, LLM support and tooling."
 outline: [2, 3]
 ---
 
@@ -152,8 +153,5 @@ onMounted(() => {
 }
 .sema-row td {
   font-weight: 600;
-}
-.sema-row td:first-child {
-  border-left: 3px solid #f59e0b !important;
 }
 </style>

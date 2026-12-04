@@ -1,4 +1,5 @@
 ---
+description: "In-memory vector store for semantic search in Sema: create, add, search and save embeddings to JSON, plus cosine similarity, dot product and normalization."
 outline: [2, 3]
 ---
 

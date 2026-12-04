@@ -1,4 +1,5 @@
 ---
+description: "Functions in Sema: define and defun, anonymous fn lambdas, #(...) shorthand lambdas, lexical scope and closures, recursion and tail-call optimization."
 outline: [2, 3]
 ---
 

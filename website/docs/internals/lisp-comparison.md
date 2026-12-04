@@ -1,3 +1,6 @@
+---
+description: "Lisp performance benchmark of 15 dialects on the 1 Billion Row Challenge: SBCL vs Chez Scheme, ECL, Racket, Clojure, Fennel, Guile, Janet and Sema."
+---
 # Lisp Dialect Benchmark
 
 How does Sema compare to other Lisp dialects on a real-world I/O-heavy workload? This page benchmarks fifteen Lisp dialects on the [1 Billion Row Challenge](https://github.com/gunnarmorling/1brc) — read weather-station measurements and compute min/mean/max per station. It is not a synthetic micro-benchmark; it exercises I/O, string parsing, hash-table accumulation, and numeric aggregation in a tight loop.

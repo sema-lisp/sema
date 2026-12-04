@@ -1,4 +1,5 @@
 ---
+description: "Assemble Raspberry Pi Pico PIO programs in Sema for RP2040 and RP2350: pio/jmp, pio/wait, pio/in, pio/out, pio/mov, delay and side-set, and pio/assemble."
 outline: [2, 3]
 ---
 

@@ -1,4 +1,5 @@
 ---
+description: "Trace LLM calls, tool executions and agent runs in Sema with OpenTelemetry: GenAI spans and metrics, one-variable setup, sessions and privacy."
 outline: [2, 3]
 ---
 

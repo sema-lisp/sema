@@ -1,4 +1,5 @@
 ---
+description: "Sema bytevectors for binary data: create, read and set bytes, copy and append, convert to lists and UTF-8 strings, and scan bytes with bytes/* functions."
 outline: [2, 3]
 ---
 

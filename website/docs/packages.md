@@ -1,4 +1,5 @@
 ---
+description: "Sema package manager: sema.toml, sema pkg add, install and publish, sema.lock, registry and git dependencies, package imports and a self-hosted registry."
 outline: [2, 3]
 ---
 

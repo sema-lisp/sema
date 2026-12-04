@@ -1,4 +1,5 @@
 ---
+description: "Sema language server (sema lsp): diagnostics, completion, hover, go-to-definition, rename, formatting and code lenses, plus Helix, Neovim and Zed setup."
 outline: [ 2, 3 ]
 ---
 

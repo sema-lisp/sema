@@ -1,4 +1,5 @@
 ---
+description: "Run Sema in five minutes: check the install, use the REPL, run a .sema script, evaluate expressions with -e and -p, and make a first LLM call."
 outline: [2, 3]
 ---
 

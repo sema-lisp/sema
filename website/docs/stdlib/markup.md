@@ -1,4 +1,5 @@
 ---
+description: "Markdown and HTML in Sema: markdown/to-html, markdown/headings and markdown/frontmatter, plus html/parse, html/select and html/text with CSS selectors."
 outline: [2, 3]
 ---
 

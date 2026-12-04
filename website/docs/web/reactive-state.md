@@ -1,4 +1,5 @@
 ---
+description: "Reactive state in Sema Web with signals: state, put!, update!, computed, batch and watch, how auto-tracking works, and patterns for forms and undo/redo."
 outline: [2, 3]
 ---
 

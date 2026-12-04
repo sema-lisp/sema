@@ -1,4 +1,5 @@
 ---
+description: "LLM cost tracking and budget caps in Sema: token usage and cost per call or session, dollar or token limits with llm/with-budget, and custom pricing."
 outline: [2, 3]
 ---
 

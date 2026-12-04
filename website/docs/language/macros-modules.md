@@ -1,4 +1,5 @@
 ---
+description: "Sema macros and modules: defmacro, gensym and auto-gensym, hygienic syntax-rules, macroexpand and eval, plus module exports and selective import."
 outline: [2, 3]
 ---
 

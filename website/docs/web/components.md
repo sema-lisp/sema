@@ -1,10 +1,11 @@
 ---
+description: "Build Sema Web UI components with defcomponent and mount!: local state, on-mount and effect hooks, keyed children, event handlers and re-render diffing."
 outline: [2, 3]
 ---
 
 # Components
 
-Components are functions that return [SIP markup](./index#sip-markup-sema-interface-primitives). When mounted to a DOM element, they automatically re-render whenever the reactive state they depend on changes.
+Components are functions that return [SIP markup](./#sip-markup-sema-interface-primitives). When mounted to a DOM element, they automatically re-render whenever the reactive state they depend on changes.
 
 ## API Reference
 

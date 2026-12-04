@@ -1,3 +1,6 @@
+---
+description: "Debug Sema Web apps: an onerror hook forwards caught component and handler errors to a reporter, and dev mode records renders, routes and streams."
+---
 # Diagnostics & Dev Mode
 
 Sema Web catches failures rather than letting them take the page down — a

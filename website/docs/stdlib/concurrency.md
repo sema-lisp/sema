@@ -1,4 +1,5 @@
 ---
+description: "Sema concurrency reference: async/spawn, async/await, async/all, async/race, timeouts, cancellation, channel/send and channel/recv, and which I/O overlaps."
 outline: [2, 3]
 ---
 

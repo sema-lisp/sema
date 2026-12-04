@@ -1,4 +1,5 @@
 ---
+description: "How Sema runs as WebAssembly in the sema.run playground: web-only functions, the virtual filesystem, HTTP and terminal differences, and what is missing."
 outline: [2, 3]
 ---
 

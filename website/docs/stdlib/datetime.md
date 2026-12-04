@@ -1,4 +1,5 @@
 ---
+description: "Date and time in Sema: time/now, time/format with strftime directives, time/parse, time/date-parts, time/add and time/diff on UTC Unix timestamps."
 outline: [2, 3]
 ---
 

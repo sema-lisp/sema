@@ -1,4 +1,5 @@
 ---
+description: "Sema math reference: the R7RS numeric tower with bignums, rationals and complex numbers, arithmetic, trigonometry, random numbers, bitwise ops."
 outline: [2, 3]
 ---
 

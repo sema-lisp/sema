@@ -1,4 +1,5 @@
 ---
+description: "Sema notebook guide: serve .sema-nb files, run code and Markdown cells, see LLM cost per cell, run headless in CI, export to Markdown and use the REST API."
 outline: [2, 3]
 ---
 

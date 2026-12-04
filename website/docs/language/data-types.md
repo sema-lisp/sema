@@ -1,4 +1,5 @@
 ---
+description: "Sema data types: integers, bignums, rationals, floats, complex numbers, strings, symbols, keywords, lists, vectors, maps, records, truthiness, type tests."
 outline: [2, 3]
 ---
 

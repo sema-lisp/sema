@@ -1,4 +1,5 @@
 ---
+description: Send Sema's OpenTelemetry LLM traces to Langfuse, Arize Phoenix, LangSmith, Datadog or Grafana, and set SEMA_OTEL_COMPAT for tools that need it.
 outline: [2, 3]
 ---
 

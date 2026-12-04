@@ -1,4 +1,5 @@
 ---
+description: "Sema vectors: square-bracket literals, O(1) indexed access with nth, conversion to and from lists, vectors vs lists, destructuring and pattern matching."
 outline: [2, 3]
 ---
 

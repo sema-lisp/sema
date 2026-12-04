@@ -1,4 +1,5 @@
 ---
+description: "Embed Sema in a Rust application as a scripting or config language: builder API, native functions, sandboxing, threading, and serving MCP from Rust."
 outline: [2, 3]
 ---
 

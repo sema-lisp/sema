@@ -1,3 +1,6 @@
+---
+description: "Sema reader internals: the lexer and token types, recursive descent parser, numeric literals, quote desugaring, dotted pairs, string escapes and spans."
+---
 # Reader Internals
 
 Sema's reader is a two-phase pipeline: a lexer tokenizes source text into `SpannedToken`s, then a recursive descent parser produces `Value` nodes directly — there is no intermediate AST. Source locations are tracked per-token and attached to compound values via an `Rc::as_ptr` trick that avoids growing the NaN-boxed `Value`.

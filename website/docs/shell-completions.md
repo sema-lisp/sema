@@ -1,4 +1,5 @@
 ---
+description: Generate Sema tab completions for bash, zsh, fish, PowerShell and Elvish with sema completions, install them, and check that your shell loads them.
 outline: [2, 3]
 ---
 

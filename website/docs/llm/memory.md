@@ -1,4 +1,5 @@
 ---
+description: "Persistent agent memory in Sema: memory/open, memory/append and memory/messages keep named conversation threads in JSONL files across process restarts."
 outline: [2, 3]
 ---
 

@@ -1,4 +1,5 @@
 ---
+description: "Sema workflow reference: defworkflow, phase, step, checkpoint and approval gates, JSONL run directories, resume, budgets, policies and the web viewer."
 outline: [2, 3]
 ---
 

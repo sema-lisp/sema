@@ -1,4 +1,5 @@
 ---
+description: "Parse and write TOML in Sema with toml/decode and toml/encode: nested tables, arrays of tables, datetimes, type mapping and config file updates."
 outline: [2, 3]
 ---
 

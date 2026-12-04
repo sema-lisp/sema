@@ -1,4 +1,5 @@
 ---
+description: "Sema context/* functions: an ambient key-value context that flows through nested calls, with scoped overrides, stacks, hidden values and log metadata."
 outline: [2, 3]
 ---
 

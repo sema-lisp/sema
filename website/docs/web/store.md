@@ -1,3 +1,6 @@
+---
+description: "Browser storage in Sema Web: store/get, store/set! and related functions wrap localStorage and sessionStorage with JSON that keeps Sema types intact."
+---
 # Storage
 
 The `store/*` namespace provides access to the browser's `localStorage` and `sessionStorage` APIs. Values are automatically JSON-serialized on write and JSON-parsed on read, so Sema types (strings, numbers, lists, maps) are preserved across storage round-trips.

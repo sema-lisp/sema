@@ -1,3 +1,6 @@
+---
+description: "How the Sema evaluator runs code: reader, macro expansion, lowering, optimization, slot resolution and bytecode compilation, plus the Env scope chain."
+---
 # Evaluator Internals
 
 Sema's evaluator is a bytecode VM. Every entry point — the CLI, the REPL, the embedding API, `eval`, `import`/`load`, macros, and async/await — compiles to bytecode and runs on the VM.

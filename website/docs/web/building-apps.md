@@ -1,3 +1,6 @@
+---
+description: "Structure a Sema Web app: .sema source in development, a .vfs archive from sema build --target web in production, the same HTML bootstrap."
+---
 # Building a Sema Web App
 
 This guide is the recommended path for building a real Sema Web application, not just embedding a small script in a page.

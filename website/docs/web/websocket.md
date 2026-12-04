@@ -1,3 +1,6 @@
+---
+description: "WebSockets in Sema Web: ws/connect, ws/send and ws/listen over the browser WebSocket, with text, binary and JSON frames feeding reactive components."
+---
 # WebSockets
 
 Sema Web ships the same `ws/*` client you use on the server, backed by the

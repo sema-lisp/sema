@@ -1,3 +1,6 @@
+---
+description: Glossary of Sema terms, from closures, macros and hygiene to NaN-boxing, upvalues, bytecode chunks, tool calls, prompt caching and OpenTelemetry spans.
+---
 # Glossary
 
 This page defines the technical vocabulary used across Sema's documentation — from Lisp fundamentals and VM internals to the LLM, observability, and tooling layers. Many words are overloaded (the same word means different things in different subsystems); those entries enumerate each meaning explicitly so you can tell them apart.

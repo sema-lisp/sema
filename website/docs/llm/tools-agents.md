@@ -1,4 +1,5 @@
 ---
+description: Define LLM tools with deftool and agents with defagent in Sema, then run the tool-calling loop with agent/run, with message history, memory and callbacks.
 outline: [2, 3]
 ---
 

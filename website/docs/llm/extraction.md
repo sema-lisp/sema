@@ -1,4 +1,5 @@
 ---
+description: "Extract typed data from text and images in Sema with llm/extract, llm/classify and llm/extract-from-image: schemas, optional fields, validation, retries."
 outline: [2, 3]
 ---
 

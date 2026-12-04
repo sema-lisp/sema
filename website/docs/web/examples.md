@@ -1,3 +1,6 @@
+---
+description: "Sema Web examples to copy: a reactive counter, a todo list and a streaming LLM chat, built with state signals, SIP markup and components in the browser."
+---
 # Examples
 
 Complete Sema Web examples using the current `state` / SIP / component APIs.

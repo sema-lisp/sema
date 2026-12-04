@@ -1,3 +1,6 @@
+---
+description: "Sema Web DOM API reference: dom/* functions to query and create elements, set attributes, classes, styles and form values, handle events and render SIP."
+---
 # DOM API
 
 The `dom/*` namespace provides a thin wrapper over the browser DOM API. All functions operate on **numeric handles** -- opaque IDs that reference DOM elements, text nodes, or events across the WASM boundary.

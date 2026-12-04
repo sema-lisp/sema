@@ -1,4 +1,5 @@
 ---
+description: "Sema standard library reference: naming conventions and an index of modules for strings, lists, maps, file I/O, HTTP, JSON, regex, SQLite and more."
 outline: [2, 3]
 ---
 

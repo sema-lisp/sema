@@ -1,3 +1,6 @@
+---
+description: "Scoped CSS for Sema Web components: css and css/scoped generate unique class names and inject rules, with pseudo-selectors and camelCase properties."
+---
 # Scoped CSS
 
 The `css` function generates unique class names and injects scoped CSS rules into the document. This provides component-level style isolation without a build step.

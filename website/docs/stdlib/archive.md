@@ -1,4 +1,5 @@
 ---
+description: "Gzip, zip and tar in Sema: gzip/compress, zip/create, zip/extract, zip/list, tar/create and tar/extract, with path traversal and symlink guards on extract."
 outline: [2, 3]
 ---
 

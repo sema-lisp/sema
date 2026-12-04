@@ -1,3 +1,6 @@
+---
+description: "Client-side SPA routing in Sema Web with router/*: declare URL patterns, navigate with router/push!, read route params and query strings, render links."
+---
 # Router
 
 The `router/*` namespace provides an SPA router built on signals. Routes are declared as a map of URL patterns to handler names, and the current route is exposed as a reactive signal, so any component that reads it re-renders on navigation.

@@ -1,4 +1,5 @@
 ---
+description: "Sema streams for incremental byte I/O: read and write files, in-memory buffers, strings and stdio through one API, with with-stream cleanup."
 outline: [2, 3]
 ---
 

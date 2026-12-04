@@ -1,4 +1,5 @@
 ---
+description: "LLM response caching in Sema: llm/with-cache stores answers on disk keyed by model and messages, with a TTL, cache keys, hit stats and clearing."
 outline: [2, 3]
 ---
 

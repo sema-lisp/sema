@@ -1,4 +1,5 @@
 ---
+description: "Unified diffs in Sema: diff/unified to make a patch, diff/apply, diff/stat, diff/hunks and diff/parse to inspect it, and patch/apply-file to patch a file."
 outline: [2, 3]
 ---
 

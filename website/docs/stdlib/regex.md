@@ -1,4 +1,5 @@
 ---
+description: "Regular expressions in Sema: regex literals, regex/match?, regex/find-all, regex/replace-all and regex/split on the Rust regex engine, with escaping tips."
 outline: [2, 3]
 ---
 

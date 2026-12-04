@@ -1,3 +1,6 @@
+---
+description: "How Sema fuzzes its VM: byte-level parser fuzzers and a grammar-based fuzzer written in Sema, with round-trip and differential oracles and the bugs found."
+---
 # Fuzzing the VM
 
 Sema is fuzzed two ways: byte-level fuzzers that hammer the parser frontend, and a **grammar-based fuzzer written in Sema itself** that generates *valid* programs and checks them against correctness oracles. The second is the interesting one — it has already found **two real, shipped bugs**: a VM crash and a case of silent integer corruption.

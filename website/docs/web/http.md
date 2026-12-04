@@ -1,3 +1,6 @@
+---
+description: "HTTP requests and Server-Sent Events in Sema Web: http/get over browser fetch, http/event-source signals with headers and POST bodies, and stream cleanup."
+---
 # HTTP & Streams
 
 Sema Web uses the normal `http/*` request functions from the stdlib for fetch-style requests, and adds a browser-specific streaming API for Server-Sent Events.

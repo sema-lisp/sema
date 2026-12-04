@@ -1,4 +1,5 @@
 ---
+description: "Sema list functions: cons, map, filter, foldl, reduce, sort-by, take and drop, association lists, grouping, set operations, windowing and statistics."
 outline: [2, 3]
 ---
 

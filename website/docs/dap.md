@@ -1,4 +1,5 @@
 ---
+description: "Debug Sema programs with sema dap: breakpoints, conditional and exception stops, stepping and variables, with Helix, VS Code, Neovim and Emacs setup."
 outline: [ 2, 3 ]
 ---
 

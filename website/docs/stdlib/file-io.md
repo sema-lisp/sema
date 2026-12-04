@@ -1,4 +1,5 @@
 ---
+description: "Sema file I/O and paths: file/read, file/write, file/read-lines, file/fold-lines, binary files, directory listing, file/glob, path/join and file watching."
 outline: [2, 3]
 ---
 

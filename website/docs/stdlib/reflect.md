@@ -1,4 +1,5 @@
 ---
+description: "Parse, format and check Sema source from Sema: read/string, read/all, format/form, and sema/check-string diagnostics as data for agent repair loops."
 outline: [2, 3]
 ---
 

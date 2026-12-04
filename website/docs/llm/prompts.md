@@ -1,4 +1,5 @@
 ---
+description: "Build LLM prompts in Sema as composable data, not string templates: create messages, concatenate prompts, fill template slots, set the system prompt."
 outline: [2, 3]
 ---
 

@@ -1,4 +1,5 @@
 ---
+description: "Sema system functions: env and sys/set-env for environment variables, sys/args, sys/platform, sys/pid, sys/which, signal handlers, shell commands and exit."
 outline: [2, 3]
 ---
 

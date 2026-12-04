@@ -1,4 +1,5 @@
 ---
+description: "Call LLMs from Sema with llm/complete, llm/stream, llm/chat and llm/send: streaming, image input, and options for model, temperature and reasoning effort."
 outline: [2, 3]
 ---
 

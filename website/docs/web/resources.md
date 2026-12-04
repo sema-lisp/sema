@@ -1,3 +1,6 @@
+---
+description: "Async resources in Sema Web: resource wraps an HTTP request in a reactive signal with loading, error and value states, plus refetch, refresh! and cancel!."
+---
 # Async Resources
 
 A resource wraps one HTTP request in a reactive signal, so a component can

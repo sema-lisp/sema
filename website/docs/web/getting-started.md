@@ -1,4 +1,5 @@
 ---
+description: "Embed the Sema Web runtime in your own page: install @sema-lang/sema-web from npm, run Sema in script tags, and set SemaWebOptions and feature flags."
 outline: [2, 3]
 ---
 
@@ -211,4 +212,4 @@ web.dispose();
 - [Components](./components) -- building interactive UIs with auto-re-rendering
 - [Building a Sema Web App](./building-apps) -- recommended project structure and production flow
 - [HTTP & Streams](./http) -- browser fetch integration and SSE streams
-- [Overview](./index) -- architecture and full feature list
+- [Overview](./) -- architecture and full feature list

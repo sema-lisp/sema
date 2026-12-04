@@ -1,4 +1,5 @@
 ---
+description: "Sema predicates and type checks: null?, nil? and empty? compared, list?, map?, number?, integer?, string?, eq? and =, and predicates for LLM types."
 outline: [2, 3]
 ---
 

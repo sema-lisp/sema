@@ -1,4 +1,5 @@
 ---
+description: Generate text embeddings in Sema with llm/embed, compute cosine similarity, rerank documents, and configure 16 providers from OpenAI to Ollama.
 outline: [2, 3]
 ---
 

@@ -1,4 +1,5 @@
 ---
+description: "Sema plugins for VS Code, Zed, IntelliJ IDEA, Neovim, Vim, Emacs, Helix and Sublime Text: install steps, syntax highlighting, LSP and debugger setup."
 outline: [2, 2]
 ---
 

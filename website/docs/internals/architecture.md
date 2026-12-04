@@ -1,3 +1,6 @@
+---
+description: "Sema architecture overview: the Rust crate map, NaN-boxed Value type, environment model, error handling, interpreter state, WASM and LLM providers."
+---
 # Architecture Overview
 
 Sema is a Lisp with distinct runtime types for prompts, messages, conversations, tools, and agents, implemented in Rust. All code runs on a single evaluator: a [bytecode VM](./bytecode-vm.md). The runtime is single-threaded (`Rc`, not `Arc`). Reference counting destroys acyclic values deterministically, and a synchronous cycle collector reclaims unreachable reference cycles.

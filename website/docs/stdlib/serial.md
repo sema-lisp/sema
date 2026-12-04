@@ -1,4 +1,5 @@
 ---
+description: "Talk to microcontrollers and UART devices from Sema: serial/list, serial/open, serial/write and serial/read-line, with a Pico 2 LED control example."
 outline: [2, 3]
 ---
 

@@ -1,4 +1,5 @@
 ---
+description: "Sema Web runs the language in the browser via WebAssembly: reactive state, SIP markup, components, DOM access, routing, storage and LLM calls via a proxy."
 outline: [2, 3]
 ---
 

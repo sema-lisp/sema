@@ -1,4 +1,5 @@
 ---
+description: "PDF text extraction in Sema: pdf/extract-text, pdf/extract-text-pages, pdf/page-count and pdf/metadata, in pure Rust with no external tools needed."
 outline: [2, 3]
 ---
 

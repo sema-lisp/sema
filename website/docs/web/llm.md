@@ -1,3 +1,6 @@
+---
+description: "LLM calls in the browser with Sema Web: llm/complete, llm/chat, llm/chat-stream, llm/extract and llm/embed go through a key-holding proxy, plus a chat UI."
+---
 # LLM Integration
 
 Sema Web brings the full `llm/*` namespace to the browser. Since API keys cannot be safely stored in client-side code, all LLM calls are routed through a lightweight proxy server that holds the keys and forwards requests to the actual provider.

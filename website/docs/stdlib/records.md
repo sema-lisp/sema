@@ -1,4 +1,5 @@
 ---
+description: "Sema records with define-record-type: constructors, predicates and field accessors, equality, pattern matching, records vs maps, and serialization."
 outline: [2, 3]
 ---
 

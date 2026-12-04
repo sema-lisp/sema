@@ -1,4 +1,5 @@
 ---
+description: "Specification of Sema's .semac bytecode file: header and magic number, string and function tables, constant pool, source maps, debug data and verification."
 outline: [2, 3]
 ---
 

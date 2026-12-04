@@ -1,4 +1,5 @@
 ---
+description: "HTTP client and JSON in Sema: http/get, http/post, http/put and http/request with headers, uploads and downloads, plus json/encode and json/decode."
 outline: [2, 3]
 ---
 

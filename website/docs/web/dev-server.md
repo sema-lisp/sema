@@ -1,3 +1,6 @@
+---
+description: "Run Sema Web apps locally with sema web: one command serves the WASM runtime, reloads on edit, proxies llm/* calls with server-side keys, shows errors."
+---
 # Dev Server
 
 `sema web` serves a Sema web app in the browser with one command — no bundler,

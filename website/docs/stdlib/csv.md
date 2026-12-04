@@ -1,4 +1,5 @@
 ---
+description: Parse and write CSV in Sema with csv/parse, csv/parse-maps and csv/encode, handling RFC 4180 quoting, with a file to CSV to processing pipeline example.
 outline: [2, 3]
 ---
 

@@ -1,3 +1,6 @@
+---
+description: "Deploy Sema Web apps as static files or with an LLM proxy on Vercel or Netlify: API keys in environment variables, CORS and a production checklist."
+---
 # Deployment
 
 This guide covers deploying Sema Web applications to production. The deployment approach depends on whether your app uses LLM features.

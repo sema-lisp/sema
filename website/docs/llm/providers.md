@@ -1,4 +1,5 @@
 ---
+description: "Configure LLM providers in Sema from env vars or llm/configure: Anthropic, OpenAI, Gemini, Ollama, any OpenAI-compatible API, and llm/define-provider."
 outline: [2, 3]
 ---
 

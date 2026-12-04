@@ -1,4 +1,5 @@
 ---
+description: "Text utilities for LLM pipelines in Sema: text/chunk, text/split-sentences, text/strip-html and other cleanup, prompt/template, and document/* helpers."
 outline: [2, 3]
 ---
 

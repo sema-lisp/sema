@@ -1,4 +1,5 @@
 ---
+description: "LLM fallback and API resilience in Sema: provider fallback chains, retry of 429 and 5xx errors with jittered backoff, rate limits and a generic retry."
 outline: [2, 3]
 ---
 

@@ -1,6 +1,6 @@
 ---
 title: Sema for LLM Agents
-description: A compact working guide for coding agents that need to write and verify Sema programs.
+description: "Guide for coding agents writing Sema: reader syntax, truthiness, bindings, errors, modules, LLM tools and agents, and a checklist to verify code."
 aside: false
 ---
 

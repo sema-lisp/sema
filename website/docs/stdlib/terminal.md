@@ -1,4 +1,5 @@
 ---
+description: "Style terminal output in Sema: term/bold, term/red, term/rgb true color, term/strip, spinners, raw-mode key input with io/read-key, and screen control."
 outline: [2, 3]
 ---
 

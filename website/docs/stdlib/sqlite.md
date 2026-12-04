@@ -1,4 +1,5 @@
 ---
+description: "SQLite in Sema with db/*: db/open, db/open-memory, db/exec and db/query with ? parameters, db/query-one, type mapping, and storing LLM extraction results."
 outline: [2, 3]
 ---
 

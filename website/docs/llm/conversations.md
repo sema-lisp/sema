@@ -1,4 +1,5 @@
 ---
+description: "Manage LLM chat history in Sema with immutable conversation values: conversation/new, say, fork, filter and map, system prompts, token counts and cost."
 outline: [2, 3]
 ---
 

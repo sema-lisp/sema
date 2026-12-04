@@ -1,4 +1,5 @@
 ---
+description: "Sema maps and hashmaps: get, assoc, dissoc, merge, keys, vals, map/update, map/filter, nested map/get-in and map/assoc-in, and hashmap/* for O(1) lookups."
 outline: [2, 3]
 ---
 

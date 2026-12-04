@@ -1,4 +1,5 @@
 ---
+description: "Detect and redact secrets and PII in Sema: secret/detect, secret/redact, pii/detect for emails, IPs and phone numbers, before logging or LLM calls."
 outline: [2, 3]
 ---
 

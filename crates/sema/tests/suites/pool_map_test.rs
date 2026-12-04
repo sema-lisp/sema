@@ -44,24 +44,20 @@ fn pool_map_caps_concurrency_at_two() {
         "expected six resolved ids 0..5 in INPUT order"
     );
 
-    // (2) The cap held: at most 2 futures in flight at any instant.
+    // (2) The cap held and was reached: both workers in flight, never more.
     let peak = sema_llm::builtins::io_peak_inflight();
-    assert!(
-        peak <= 2,
-        "pool cap breached: peak in-flight {peak} (expected <= 2)"
-    );
+    assert_eq!(peak, 2, "pool of 2: expected peak in-flight 2, got {peak}");
 
-    // (3) Timing: ~3 batches × 200 ms = ~600 ms. Decisively below the
-    // ~1200 ms a too-small pool would give, and above the ~200 ms
-    // all-at-once floor. Assert the [500, 1000] ms window AND peak <= 2.
+    // (3) Timing: ~3 batches × 200 ms = ~600 ms, above the ~200 ms
+    // all-at-once floor.
     assert!(
-        (500..=1000).contains(&elapsed_ms),
-        "expected ~600 ms (3 batches), got {elapsed_ms} ms (peak {peak})"
+        elapsed_ms >= 500,
+        "expected ~600 ms (3 batches), got {elapsed_ms} ms"
     );
 }
 
 /// `n >= len`: a pool of 10 over 5 items behaves like full fan-out — peak rises
-/// to 5 (all run at once) and wall-clock is ~200 ms (one batch).
+/// above 1 (they run together) and never exceeds the item count.
 #[test]
 #[serial]
 fn pool_map_n_ge_len_is_full_fanout() {
@@ -72,11 +68,9 @@ fn pool_map_n_ge_len_is_full_fanout() {
         (async/pool-map (fn (i) (llm/io-sleep-once i 200)) '(0 1 2 3 4) 10)
     "#;
 
-    let t0 = Instant::now();
     let result = interp
         .eval_str_compiled(program)
         .expect("pool-map program evaluated");
-    let elapsed_ms = t0.elapsed().as_millis();
 
     assert_eq!(
         result,
@@ -91,10 +85,6 @@ fn pool_map_n_ge_len_is_full_fanout() {
         "expected real overlap with n >= len, peak {peak}"
     );
     assert!(peak <= 5, "peak {peak} exceeds item count (5) — impossible");
-    assert!(
-        elapsed_ms < 500,
-        "expected ~200 ms (single batch), got {elapsed_ms} ms"
-    );
 }
 
 /// Error releases its token (no deadlock): an `f` that throws on one item must

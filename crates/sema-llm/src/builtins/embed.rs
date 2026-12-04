@@ -512,6 +512,7 @@ pub(super) fn register(env: &Env, unrestricted: bool) {
                     resource,
                     move || async move {
                         let work = async move {
+                            let _inflight = InflightGuard::new();
                             match provider_for_job.embed_future(req_for_job.clone()) {
                                 Some(fut) => fut.await,
                                 None => {

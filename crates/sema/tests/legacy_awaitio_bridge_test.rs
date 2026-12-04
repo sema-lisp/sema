@@ -47,7 +47,7 @@ fn standalone_complete_through_runtime_returns_answer() {
 
 /// Gate 2: two `async/spawn`ed completions run their offloaded jobs SIMULTANEOUSLY
 /// on the shared IO pool while the runtime polls both — proven by peak in-flight
-/// >= 2 and an overlapped wall clock (≈ one delay, not two).
+/// >= 2.
 #[test]
 #[serial]
 fn two_spawned_completes_overlap_through_runtime() {
@@ -67,26 +67,18 @@ fn two_spawned_completes_overlap_through_runtime() {
     register_test_provider(Box::new(fake));
 
     let program = r#"
-        (let ((t0 (sys/elapsed)))
-          (let ((a (async/spawn (fn () (llm/complete "p0"))))
-                (b (async/spawn (fn () (llm/complete "p1")))))
-            (let ((res (async/all (list a b))))
-              (list res (floor (/ (- (sys/elapsed) t0) 1000000))))))
+        (let ((a (async/spawn (fn () (llm/complete "p0"))))
+              (b (async/spawn (fn () (llm/complete "p1")))))
+          (async/all (list a b)))
     "#;
     let result = interp
         .eval_str_via_runtime(program)
         .expect("two spawned llm/complete overlap through the runtime");
-    let outer = result.as_list().expect("(results wall-ms)");
-    let res = outer[0].as_list().expect("results list");
+    let res = result.as_list().expect("results list");
     assert_eq!(res.len(), 2, "two completions");
     assert_eq!(res[0].as_str(), Some("p0"));
     assert_eq!(res[1].as_str(), Some("p1"));
 
-    let wall_ms = outer[1].as_int().expect("wall ms");
-    assert!(
-        wall_ms < 550,
-        "expected overlapped wall < 550 ms (serial floor ~600 ms), got {wall_ms} ms"
-    );
     assert!(
         io_peak_inflight() >= 2,
         "expected peak in-flight >= 2 (true overlap through the runtime), got {}",

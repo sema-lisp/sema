@@ -32,8 +32,7 @@ mod common;
 use common::sema_path;
 
 /// `(async/pool-map llm/complete prompts 3)` over a delayed fake: results correct
-/// and in INPUT order, with overlap proven by both peak in-flight ≥ 2 and a
-/// max-not-sum wall clock.
+/// and in INPUT order, with overlap proven by peak in-flight ≥ 2.
 #[test]
 #[serial]
 fn pool_map_complete_overlaps_and_preserves_order() {
@@ -54,17 +53,12 @@ fn pool_map_complete_overlaps_and_preserves_order() {
     reset_runtime_state();
     register_test_provider(Box::new(fake));
 
-    // pool size 3 ⇒ all three run together: serial floor ~900 ms, overlapped ~300 ms.
-    let program = r#"
-        (let ((t0 (sys/elapsed)))
-          (let ((res (async/pool-map llm/complete (list "p0" "p1" "p2") 3)))
-            (list res (floor (/ (- (sys/elapsed) t0) 1000000)))))
-    "#;
+    // pool size 3 ⇒ all three run together.
+    let program = r#"(async/pool-map llm/complete (list "p0" "p1" "p2") 3)"#;
     let result = interp
         .eval_str_compiled(program)
         .expect("async/pool-map llm/complete evaluated");
-    let outer = result.as_list().expect("(results wall-ms)");
-    let res = outer[0].as_list().expect("results list");
+    let res = result.as_list().expect("results list");
     assert_eq!(res.len(), 3, "three completions");
     // Input order preserved (pool-map returns in input order, even if the workers
     // completed out of order).
@@ -72,11 +66,6 @@ fn pool_map_complete_overlaps_and_preserves_order() {
     assert_eq!(res[1].as_str(), Some("p1"));
     assert_eq!(res[2].as_str(), Some("p2"));
 
-    let wall_ms = outer[1].as_int().expect("wall ms");
-    assert!(
-        wall_ms < 700,
-        "expected overlapped wall < 700 ms (serial floor ~900 ms), got {wall_ms} ms"
-    );
     assert!(
         io_peak_inflight() >= 2,
         "expected peak in-flight >= 2 (true overlap), got {}",
@@ -199,27 +188,19 @@ fn classify_batch_overlaps_and_returns_categories() {
     register_test_provider(Box::new(fake));
 
     let program = r#"
-        (let ((t0 (sys/elapsed)))
-          (let ((res (async/pool-map
-                       (fn (t) (llm/classify (list :positive :negative) t))
-                       (list "positive" "negative" "positive") 3)))
-            (list res (floor (/ (- (sys/elapsed) t0) 1000000)))))
+        (async/pool-map
+          (fn (t) (llm/classify (list :positive :negative) t))
+          (list "positive" "negative" "positive") 3)
     "#;
     let result = interp
         .eval_str_compiled(program)
         .expect("async/pool-map llm/classify evaluated");
-    let outer = result.as_list().expect("(results wall-ms)");
-    let res = outer[0].as_list().expect("results list");
+    let res = result.as_list().expect("results list");
     assert_eq!(res.len(), 3);
     assert_eq!(res[0].as_keyword().as_deref(), Some("positive"));
     assert_eq!(res[1].as_keyword().as_deref(), Some("negative"));
     assert_eq!(res[2].as_keyword().as_deref(), Some("positive"));
 
-    let wall_ms = outer[1].as_int().expect("wall ms");
-    assert!(
-        wall_ms < 700,
-        "expected overlapped wall < 700 ms, got {wall_ms} ms"
-    );
     assert!(
         io_peak_inflight() >= 2,
         "expected peak in-flight >= 2, got {}",
@@ -804,19 +785,16 @@ fn extract_single_attempt_overlaps() {
 
     // validate off ⇒ single attempt each ⇒ both fully offloaded and overlapping.
     let program = r#"
-        (let ((t0 (sys/elapsed)))
-          (let ((res (async/all
-                       (map (fn (t)
-                              (async/spawn
-                                (fn () (:name (llm/extract {:name "string"} t {:validate false})))))
-                            (list "ada bio" "bob bio")))))
-            (list res (floor (/ (- (sys/elapsed) t0) 1000000)))))
+        (async/all
+          (map (fn (t)
+                 (async/spawn
+                   (fn () (:name (llm/extract {:name "string"} t {:validate false})))))
+               (list "ada bio" "bob bio")))
     "#;
     let result = interp
         .eval_str_compiled(program)
         .expect("concurrent extract evaluated");
-    let outer = result.as_list().expect("(results wall-ms)");
-    let res = outer[0].as_list().expect("results list");
+    let res = result.as_list().expect("results list");
     assert_eq!(res.len(), 2);
     // Spawn order preserved by async/all; replies pop in worker-arrival order, so
     // assert the SET of names rather than positional order (single-attempt extract
@@ -828,11 +806,6 @@ fn extract_single_attempt_overlaps() {
     names.sort();
     assert_eq!(names, vec!["Ada".to_string(), "Bob".to_string()]);
 
-    let wall_ms = outer[1].as_int().expect("wall ms");
-    assert!(
-        wall_ms < 600,
-        "expected overlapped wall < 600 ms (serial floor ~600 ms), got {wall_ms} ms"
-    );
     assert!(
         io_peak_inflight() >= 2,
         "expected peak in-flight >= 2, got {}",

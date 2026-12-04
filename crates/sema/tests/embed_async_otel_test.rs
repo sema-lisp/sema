@@ -1,28 +1,29 @@
 //! Gate for concurrent single-shot `llm/embed` with full per-task OTel tracing.
 //!
 //! Two concurrent `llm/embed`s (spawned tasks) must (1) OVERLAP on the
-//! cooperative scheduler — wall ≈ max(delay), not the sum — and (2) each emit a
+//! cooperative scheduler — peak in-flight >= 2 — and (2) each emit a
 //! DISTINCT, correctly-isolated `embeddings` span: distinct trace_id + span_id,
 //! neither parenting the other, each carrying its OWN input-token total (the
 //! per-task otel-isolation proof). The sync path is unchanged: one embed outside
 //! an async context emits exactly one correct span.
 //!
 //! Deterministic + keyless (a delayed FakeProvider embed). Own binary — the
-//! in-memory exporter and `sema_otel::testing::install()` are process-global, so
-//! the timing/overlap test must not share a process with unrelated span capture.
+//! in-memory exporter, `sema_otel::testing::install()` and the in-flight gauge are
+//! process-global, so the overlap test must not share a process with unrelated
+//! span capture.
 
 #![cfg(not(target_arch = "wasm32"))]
 
-use std::time::Instant;
-
 use sema_eval::Interpreter;
-use sema_llm::builtins::{register_test_provider, reset_runtime_state};
+use sema_llm::builtins::{
+    io_peak_inflight, register_test_provider, reset_io_inflight, reset_runtime_state,
+};
 use sema_llm::fake::FakeProvider;
 use serial_test::serial;
 
 /// Two concurrent `llm/embed`s overlap AND produce two distinct, isolated
 /// `embeddings` spans. The FakeProvider injects a 300 ms delay into each
-/// `embed()`, so two serial embeds would take ~600 ms; overlapping ~300 ms.
+/// `embed()`, long enough that both requests are in flight together.
 /// Each embed is scripted with a DISTINCT prompt-token count (7 / 11) so the two
 /// spans must carry their own input-token totals — proving the per-task otel TLS
 /// swap kept them isolated rather than cross-contaminating one shared stack.
@@ -30,6 +31,7 @@ use serial_test::serial;
 #[serial]
 fn two_concurrent_embeds_overlap_with_isolated_spans() {
     let cap = sema_otel::testing::install();
+    reset_io_inflight();
 
     // Two scripted embeds, in spawn order: distinct vectors + distinct token
     // counts. `async/all` preserves spawn (input) order, so embed #0 (7 tokens)
@@ -46,30 +48,26 @@ fn two_concurrent_embeds_overlap_with_isolated_spans() {
     register_test_provider(Box::new(fake));
 
     let program = r#"
-        (let ((t0 (sys/elapsed)))
-          (let ((res (async/all
-                       (map (fn (t) (async/spawn (fn () (embedding/length (llm/embed t)))))
-                            (list "alpha" "beta")))))
-            (list res (floor (/ (- (sys/elapsed) t0) 1000000)))))
+        (async/all
+          (map (fn (t) (async/spawn (fn () (embedding/length (llm/embed t)))))
+               (list "alpha" "beta")))
     "#;
 
-    let t0 = Instant::now();
     let result = interp
         .eval_str_compiled(program)
         .expect("concurrent embed program evaluated");
-    let wall_ms = t0.elapsed().as_millis();
 
     // (1a) Correctness: two embeddings, each 3-dim (24 bytes / 8).
-    let outer = result.as_list().expect("result is (results wall-ms)");
-    let res = outer[0].as_list().expect("results list");
+    let res = result.as_list().expect("results list");
     assert_eq!(res.len(), 2, "expected two embedding results");
     assert_eq!(res[0].as_int(), Some(3), "embed #0 has 3 dims");
     assert_eq!(res[1].as_int(), Some(3), "embed #1 has 3 dims");
 
-    // (1b) Overlap: serial floor ~600 ms; overlapping ~300 ms. Generous ceiling.
+    // (1b) Overlap: both requests were in flight at once.
     assert!(
-        wall_ms < 500,
-        "expected overlapped wall-clock < 500 ms (serial floor ~600 ms), got {wall_ms} ms"
+        io_peak_inflight() >= 2,
+        "expected peak in-flight >= 2, got {}",
+        io_peak_inflight()
     );
 
     // (2) Two distinct, isolated `embeddings` spans.
@@ -176,27 +174,23 @@ fn embed_is_first_class_and_pool_mappable() {
     assert_eq!(dims[1].as_int(), Some(3));
 
     // (c) `(async/pool-map llm/embed chunks N)` — the headline RAG pattern — runs
-    // concurrently (overlap wall ≈ ceil(4/2)*300 = 600 ms, not 4*300 = 1200 ms
-    // serial) and returns results in INPUT order.
+    // two at a time and returns results in INPUT order.
+    reset_io_inflight();
     let program = r#"
-        (let ((t0 (sys/elapsed)))
-          (let ((res (async/pool-map llm/embed (list "w" "x" "y" "z") 2)))
-            (list (map embedding/length res)
-                  (floor (/ (- (sys/elapsed) t0) 1000000)))))
+        (map embedding/length (async/pool-map llm/embed (list "w" "x" "y" "z") 2))
     "#;
     let result = interp
         .eval_str_compiled(program)
         .expect("async/pool-map llm/embed evaluated");
-    let outer = result.as_list().expect("(dims wall-ms)");
-    let dims = outer[0].as_list().expect("dims list");
+    let dims = result.as_list().expect("dims list");
     assert_eq!(dims.len(), 4, "four embeddings in input order");
     for d in dims {
         assert_eq!(d.as_int(), Some(3));
     }
-    let wall_ms = outer[1].as_int().expect("wall ms");
-    assert!(
-        wall_ms < 1000,
-        "expected overlapped wall < 1000 ms (serial floor ~1200 ms), got {wall_ms} ms"
+    assert_eq!(
+        io_peak_inflight(),
+        2,
+        "a pool of 2 should keep exactly two embeds in flight at its peak"
     );
 }
 

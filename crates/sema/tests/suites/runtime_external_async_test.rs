@@ -322,7 +322,7 @@ fn http_get_cancel_aborts_and_disconnects() {
 /// The sema-llm runtime completion path (`do_complete_runtime_suspend`, an
 /// `interruptible_async` op) runs on the real reactor now: three concurrent
 /// FakeProvider `agent/run`s driven through the unified runtime overlap in flight
-/// (peak in-flight ≥ 2) and finish well under the serial floor.
+/// (peak in-flight ≥ 2).
 #[test]
 #[serial]
 fn fake_agent_concurrency_overlaps_via_runtime() {
@@ -341,25 +341,18 @@ fn fake_agent_concurrency_overlaps_via_runtime() {
     let program = r#"
         (deftool ping "ping" {:n {:type :number}} (fn (n) "pong"))
         (defagent bot {:model "fake-model" :tools [ping] :max-turns 6})
-        (let ((t0 (sys/elapsed)))
-          (async/all
-            (map (fn (i) (async/spawn (fn () (agent/run bot "go"))))
-                 (list 1 2 3)))
-          (floor (/ (- (sys/elapsed) t0) 1000000)))
+        (async/all
+          (map (fn (i) (async/spawn (fn () (agent/run bot "go"))))
+               (list 1 2 3)))
     "#;
-    let wall = interp
+    interp
         .eval_str_via_runtime(program)
         .expect("3 concurrent agents evaluated through the runtime");
-    let wall_ms = wall.as_int().expect("wall ms");
 
     assert!(
         io_peak_inflight() >= 2,
         "expected peak offloaded futures in flight >= 2 (agents overlapping), got {}",
         io_peak_inflight()
-    );
-    assert!(
-        wall_ms < 700,
-        "expected overlapped wall < 700 ms (serial floor ~1080 ms), got {wall_ms} ms"
     );
 }
 

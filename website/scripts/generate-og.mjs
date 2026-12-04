@@ -61,7 +61,7 @@ function stripInline(s) {
   return s
     .replace(/`([^`]+)`/g, '$1') // inline code
     .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1') // links -> text
-    .replace(/[*_~]/g, '') // emphasis
+    .replace(/(?<!\w)(\*\*|__|\*|_|~~)(?=\S)(.+?)(?<=\S)\1(?!\w)/g, '$2') // emphasis
     .replace(/\s+/g, ' ')
     .trim()
 }

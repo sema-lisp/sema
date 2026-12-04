@@ -1074,6 +1074,21 @@ mod tests {
     }
 
     #[test]
+    fn parked_cell_past_budget_reports_the_time_budget() {
+        let mut engine = test_engine();
+        engine.set_cell_timeout(Some(Duration::from_millis(200)));
+
+        let (_, result) = engine.create_and_eval("(sleep 5000)").unwrap();
+
+        assert_eq!(result.output.output_type, OutputType::Error);
+        assert!(
+            result.output.display.contains("time budget"),
+            "a cell stopped at its deadline should say so; got: {}",
+            result.output.display
+        );
+    }
+
+    #[test]
     fn engine_recovers_after_timeout() {
         let mut engine = test_engine();
         engine.set_cell_timeout(Some(Duration::from_millis(300)));

@@ -836,6 +836,7 @@ impl Interpreter {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
+        let mut deadline_cancelled = false;
         loop {
             if self
                 .ctx
@@ -844,15 +845,21 @@ impl Interpreter {
                 .is_some_and(|d| web_time::Instant::now() >= d)
             {
                 runtime.cancel_root(handle.id(), sema_core::runtime::CancelReason::HostStop);
+                deadline_cancelled = true;
             }
             match handle.poll_result() {
                 RootPoll::Ready(settlement) => {
                     let result = match &settlement.outcome {
                         sema_core::runtime::TaskOutcome::Returned(value) => Ok(value.clone()),
                         sema_core::runtime::TaskOutcome::Failed(error) => Err(error.clone()),
-                        sema_core::runtime::TaskOutcome::Cancelled(reason) => {
-                            Err(SemaError::eval(format!("evaluation cancelled: {reason:?}")))
-                        }
+                        sema_core::runtime::TaskOutcome::Cancelled(reason) => Err(self
+                            .ctx
+                            .check_deadline()
+                            .err()
+                            .filter(|_| deadline_cancelled)
+                            .unwrap_or_else(|| {
+                                SemaError::eval(format!("evaluation cancelled: {reason:?}"))
+                            })),
                     };
                     if isolated {
                         return result;

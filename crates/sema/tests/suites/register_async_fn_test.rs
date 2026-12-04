@@ -47,15 +47,22 @@ impl Drop for DropSignal {
 }
 
 /// Register `name` as a host function whose future never completes on its own;
-/// the returned receiver fires once the future is dropped.
-fn register_forever(interp: &Interpreter, name: &str) -> mpsc::Receiver<&'static str> {
-    let (tx, rx) = mpsc::channel();
-    let tx = Mutex::new(tx);
+/// the first receiver fires once the future starts on the pool, the second once
+/// it is dropped.
+fn register_forever(
+    interp: &Interpreter,
+    name: &str,
+) -> (mpsc::Receiver<()>, mpsc::Receiver<&'static str>) {
+    let (started_tx, started_rx) = mpsc::channel();
+    let (dropped_tx, dropped_rx) = mpsc::channel();
+    let started_tx = Mutex::new(started_tx);
+    let dropped_tx = Mutex::new(dropped_tx);
     interp.register_async_fn(
         name,
         |_args| Ok(()),
         move |_: ()| {
-            let guard = DropSignal(tx.lock().expect("drop signal lock").clone());
+            let _ = started_tx.lock().expect("started signal lock").send(());
+            let guard = DropSignal(dropped_tx.lock().expect("drop signal lock").clone());
             async move {
                 let _guard = guard;
                 std::future::pending::<()>().await;
@@ -64,7 +71,7 @@ fn register_forever(interp: &Interpreter, name: &str) -> mpsc::Receiver<&'static
         },
         |_| Ok(Value::nil()),
     );
-    rx
+    (started_rx, dropped_rx)
 }
 
 #[test]
@@ -342,7 +349,7 @@ fn macro_transformer_cannot_call_an_async_native() {
 #[test]
 fn with_timeout_cancels_and_drops_the_host_future() {
     let interp = Interpreter::new();
-    let dropped = register_forever(&interp, "host/forever");
+    let (_started, dropped) = register_forever(&interp, "host/forever");
 
     let error = interp
         .eval_str("(async/with-timeout 20 (fn () (host/forever)))")
@@ -370,18 +377,17 @@ fn with_timeout_cancels_and_drops_the_host_future() {
 #[test]
 fn async_cancel_settles_the_task_and_drops_the_host_future() {
     let interp = Interpreter::new();
-    let dropped = register_forever(&interp, "host/forever");
+    let (started, dropped) = register_forever(&interp, "host/forever");
     let weak_bindings = std::rc::Rc::downgrade(&interp.global_env().bindings);
 
+    interp
+        .eval_str("(define p (async (host/forever))) (async/sleep 1)")
+        .expect("spawned task parks on the host future");
+    started
+        .recv_timeout(WAIT)
+        .expect("host future started on the pool");
     let value = interp
-        .eval_str(
-            r#"
-            (define p (async (host/forever)))
-            (async/sleep 1)
-            (async/cancel p)
-            (try (async/await p) (catch e (:type e)))
-            "#,
-        )
+        .eval_str("(async/cancel p) (try (async/await p) (catch e (:type e)))")
         .expect("awaiting a cancelled promise is catchable");
     assert_eq!(value, Value::keyword("cancelled"));
     assert_eq!(dropped.recv_timeout(WAIT), Ok("dropped"));
@@ -426,10 +432,14 @@ fn interpreter_drop_cancels_a_pending_cooperative_future() {
     let elapsed;
     let weak_bindings = {
         let interp = Interpreter::new();
-        dropped = register_forever(&interp, "host/forever");
+        let started;
+        (started, dropped) = register_forever(&interp, "host/forever");
         interp
             .eval_str("(define p (async (host/forever))) (async/sleep 1)")
             .expect("spawned task parks on the host future");
+        started
+            .recv_timeout(WAIT)
+            .expect("host future started on the pool");
         let weak = std::rc::Rc::downgrade(&interp.global_env().bindings);
         let start = Instant::now();
         drop(interp);

@@ -96,6 +96,17 @@ not.**
 leaving `io_peak_inflight() >= 2` as each test's concurrency oracle (that
 answers open question 2 below).
 
+**Update 2026-12-04:** the Windows nightly recorded an assertion for this
+family. `llm_root_nonblocking_test::root_rate_limit_pacing_parks_while_a_sibling_runs`
+got `["provider" "sibling"]`. At `llm/with-rate-limit 10.0` the second call
+waits 100 ms minus the first call's duration, while the sibling needs its
+10 ms sleep plus a 15.6 ms Windows timer tick, so a slow first call closes
+the gap. `sema_stream_rate_pacing_uses_a_structural_timer` (run 3) and
+`sema_provider_rate_pacing_uses_a_structural_timer` share the pattern. All
+three now run at 2 rps (a 500 ms gap) and keep the timed sibling. The same
+nightly removed the remaining overlap ceilings that `io_peak_inflight()`
+already covers.
+
 ## Open questions, in priority order
 
 1. What did the four failures actually assert? Nothing proceeds without this.

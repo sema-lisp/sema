@@ -14,7 +14,7 @@ Sema is a Scheme-like Lisp where prompts are s-expressions, conversations are pe
 - **LLMs as language primitives** — prompts, messages, conversations, tools, and agents are first-class data types, not string templates bolted on
 - **Multi-provider** — Anthropic, OpenAI, Gemini, Groq, xAI, Mistral, Ollama, and more, all auto-configured from environment variables
 - **Practical Lisp** — closures, tail-call optimization, macros, modules, error handling, HTTP, file I/O, regex, JSON — everything you need to build real programs
-- **Embeddable** — clean Rust crate structure, builder API, sync interface ([learn more](./embedding.md))
+- **Embeddable** — clean Rust crate structure, builder API, sync interface ([embedding Sema in Rust](./embedding.md))
 
 ## Installation
 

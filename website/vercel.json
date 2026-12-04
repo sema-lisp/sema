@@ -52,6 +52,11 @@
       "permanent": true
     },
     {
+      "source": "/:section(internals|language|llm|stdlib|tutorial|web)/",
+      "destination": "/docs/:section/",
+      "permanent": true
+    },
+    {
       "source": "/:section(internals|language|llm|stdlib|tutorial|web)/:path*",
       "destination": "/docs/:section/:path*",
       "permanent": true
@@ -68,6 +73,11 @@
     },
     {
       "source": "/docs/internals",
+      "destination": "/docs/internals/architecture",
+      "permanent": true
+    },
+    {
+      "source": "/docs/internals/",
       "destination": "/docs/internals/architecture",
       "permanent": true
     }

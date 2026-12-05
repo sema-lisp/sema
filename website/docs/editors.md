@@ -69,7 +69,7 @@ To hack on it locally, clone [`zed-sema`](https://github.com/sema-lisp/zed-sema)
 - Syntax highlighting, `;` comments with TODO/FIXME highlighting, auto-pairs, and bracket matching
 - Code outline for top-level definitions and block forms
 - 2-space auto-indent; Vim text objects (`af`/`if` for functions, `ac`/`ic` for agents/tools)
-- **Runnables** — a gutter ▶ to run the file or evaluate the selected form (see note below)
+- **Runnables** — a gutter ▶ on each top-level form that runs the file (see note below)
 - **Language server** and **debugging** via `sema lsp` / `sema dap`
 - **MCP server** — not bundled, because Zed no longer accepts MCP servers in extensions. Add `sema mcp` to the agent panel yourself ([setup](/docs/mcp#zed))
 - Secret redaction for `llm/configure`/`llm/define-provider`/`llm/auto-configure` arguments during screen sharing

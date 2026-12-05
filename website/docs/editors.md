@@ -16,7 +16,7 @@ Every plugin provides syntax highlighting for the full standard library, special
 | Editor | Repo | LSP | DAP | MCP | Highlighting |
 | --- | --- | :---: | :---: | :---: | --- |
 | VS Code | [`vscode-sema`](https://github.com/sema-lisp/vscode-sema) | ✓ | ✓ | ✓ | TextMate |
-| Zed | [`zed-sema`](https://github.com/sema-lisp/zed-sema) | ✓ | ✓ | ✓ | tree-sitter |
+| Zed | [`zed-sema`](https://github.com/sema-lisp/zed-sema) | ✓ | ✓ | — | tree-sitter |
 | IntelliJ | [`intellij-sema`](https://github.com/sema-lisp/intellij-sema) | ✓ | ✓ | — | own lexer |
 | Neovim | [`sema.nvim`](https://github.com/sema-lisp/sema.nvim) | ✓ | ✓* | — | tree-sitter |
 | Vim | [`sema.vim`](https://github.com/sema-lisp/sema.vim) | — | — | — | Vimscript |
@@ -56,7 +56,7 @@ Or open the Extensions view (<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>X</kbd> / <kbd
 
 ## Zed
 
-Extension built on the shared [tree-sitter-sema](https://github.com/sema-lisp/tree-sitter-sema) grammar, with LSP, DAP, runnables, and the Sema MCP context server.
+Extension built on the shared [tree-sitter-sema](https://github.com/sema-lisp/tree-sitter-sema) grammar, with LSP, DAP, and runnables.
 
 ### Install
 
@@ -66,12 +66,12 @@ To hack on it locally, clone [`zed-sema`](https://github.com/sema-lisp/zed-sema)
 
 ### Features
 
-- Syntax highlighting, `;` line and `#| … |#` block comments (with TODO/FIXME injection), auto-pairs, and bracket matching
+- Syntax highlighting, `;` comments with TODO/FIXME highlighting, auto-pairs, and bracket matching
 - Code outline for top-level definitions and block forms
 - 2-space auto-indent; Vim text objects (`af`/`if` for functions, `ac`/`ic` for agents/tools)
 - **Runnables** — a gutter ▶ to run the file or evaluate the selected form (see note below)
 - **Language server** and **debugging** via `sema lsp` / `sema dap`
-- **MCP server** — registers `sema mcp` with Zed's agent panel
+- **MCP server** — not bundled, because Zed no longer accepts MCP servers in extensions. Add `sema mcp` to the agent panel yourself ([setup](/docs/mcp#zed))
 - Secret redaction for `llm/configure`/`llm/define-provider`/`llm/auto-configure` arguments during screen sharing
 
 ::: tip Runnables need a one-time task

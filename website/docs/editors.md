@@ -60,23 +60,17 @@ Extension built on the shared [tree-sitter-sema](https://github.com/sema-lisp/tr
 
 ### Install
 
-From inside Zed: <kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd> → **zed: extensions** → search for **Sema** → Install. The grammar is fetched automatically at the commit pinned in `extension.toml` — no manual grammar setup.
-
-To hack on it locally, clone [`zed-sema`](https://github.com/sema-lisp/zed-sema) and use **zed: install dev extension**.
+The extension is awaiting review for Zed's extension registry ([zed-industries/extensions#8535](https://github.com/zed-industries/extensions/pull/8535)). Until it is listed there, install it as a dev extension: clone [`zed-sema`](https://github.com/sema-lisp/zed-sema), then run **zed: install dev extension** from the command palette (<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>P</kbd>) and pick the cloned folder. The grammar is fetched automatically at the commit pinned in `extension.toml` — no manual grammar setup.
 
 ### Features
 
 - Syntax highlighting, `;` comments with TODO/FIXME highlighting, auto-pairs, and bracket matching
 - Code outline for top-level definitions and block forms
 - 2-space auto-indent; Vim text objects (`af`/`if` for functions, `ac`/`ic` for agents/tools)
-- **Runnables** — a gutter ▶ on each top-level form that runs the file (see note below)
+- **Runnables** — a gutter ▶ on each top-level form that runs the file with `sema`
 - **Language server** and **debugging** via `sema lsp` / `sema dap`
 - **MCP server** — not bundled, because Zed no longer accepts MCP servers in extensions. Add `sema mcp` to the agent panel yourself ([setup](/docs/mcp#zed))
 - Secret redaction for `llm/configure`/`llm/define-provider`/`llm/auto-configure` arguments during screen sharing
-
-::: tip Runnables need a one-time task
-Zed doesn't let an extension bundle the task its ▶ button runs. Add it once via **zed: open tasks** (see the [repo README](https://github.com/sema-lisp/zed-sema#running-sema-files) for the `tasks.json` snippet).
-:::
 
 ## IntelliJ IDEA
 

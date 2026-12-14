@@ -585,9 +585,33 @@ fn route(
                 }
                 approval::handle_decision(state, id, approval_id, body)
             }
+            ("GET", [id, "events.jsonl"]) => {
+                if is_safe_segment(id) {
+                    let dir = state.run_dir.join(id);
+                    if let Ok(mut bytes) = std::fs::read(dir.join("events.jsonl")) {
+                        // Concatenate any --resume continuation segments in numeric order,
+                        // matching ingest::sync_run so the browser sees resumed outcomes.
+                        let mut n = 1usize;
+                        loop {
+                            let seg = dir.join(format!("events.resume-{n}.jsonl"));
+                            match std::fs::read(&seg) {
+                                Ok(seg_bytes) => {
+                                    if !bytes.is_empty() && !bytes.ends_with(b"\n") {
+                                        bytes.push(b'\n');
+                                    }
+                                    bytes.extend_from_slice(&seg_bytes);
+                                    n += 1;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        return ("200 OK", "application/x-ndjson", bytes);
+                    }
+                }
+                not_found()
+            }
             ("GET", [id, file]) => {
                 let (ctype, ok) = match *file {
-                    "events.jsonl" => ("application/x-ndjson", true),
                     "result.json" | "metadata.json" | "args.json" => ("application/json", true),
                     _ => ("", false),
                 };
@@ -745,6 +769,30 @@ mod tests {
 
         let (s5, _, _) = route("GET", "/nope", None, b"", &state);
         assert_eq!(s5, "404 Not Found");
+    }
+
+    #[test]
+    fn events_route_concatenates_resume_segments_in_order() {
+        let tmp = std::env::temp_dir().join(format!("sema-wf-view-{}", std::process::id()));
+        let run = tmp.join("run-1");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&run).unwrap();
+        std::fs::write(run.join("events.jsonl"), "{\"event\":\"run.started\"}\n").unwrap();
+        std::fs::write(
+            run.join("events.resume-1.jsonl"),
+            "{\"event\":\"run.ended\",\"status\":\"succeeded\"}\n",
+        )
+        .unwrap();
+        let state = test_state(&tmp);
+        let (status, ctype, body) = route("GET", "/api/run/run-1/events.jsonl", None, b"", &state);
+        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(status, "200 OK");
+        assert_eq!(ctype, "application/x-ndjson");
+        let text = String::from_utf8(body).unwrap();
+        assert_eq!(
+            text,
+            "{\"event\":\"run.started\"}\n{\"event\":\"run.ended\",\"status\":\"succeeded\"}\n"
+        );
     }
 
     #[test]

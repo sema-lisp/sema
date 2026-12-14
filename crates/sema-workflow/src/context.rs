@@ -148,7 +148,16 @@ impl Drop for WorkflowHostConfigGuard {
     }
 }
 
+thread_local! {
+    static LAST_RUN_ID: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+pub fn last_run_id() -> Option<String> {
+    LAST_RUN_ID.with(|slot| slot.borrow().clone())
+}
+
 pub fn install_host_config(config: WorkflowHostConfig) -> WorkflowHostConfigGuard {
+    LAST_RUN_ID.with(|slot| *slot.borrow_mut() = None);
     let previous = HOST_CONFIG.with(|slot| slot.borrow_mut().replace(config));
     WorkflowHostConfigGuard { previous }
 }
@@ -289,6 +298,7 @@ impl WorkflowCtx {
             .get("tokens")
             .and_then(|v| v.as_int().or_else(|| v.as_float().map(|f| f as i64)))
             .map(|i| i as u64);
+        LAST_RUN_ID.with(|slot| *slot.borrow_mut() = Some(run_id.clone()));
         Rc::new(WorkflowCtx {
             run_id,
             workflow_name: RefCell::new(String::new()),

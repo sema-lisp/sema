@@ -234,15 +234,19 @@ pub fn register_llm_builtins(env: &Env, sandbox: &sema_core::Sandbox) {
     // current ambient LLM scope, so tasks spawned afterward inherit deterministic
     // replay without touching test source. Only honored outside the sandbox (it
     // reads/writes a file path from the environment).
-    if unrestricted {
-        if let Ok(path) = std::env::var("SEMA_LLM_CASSETTE") {
-            if !path.is_empty() {
+    if let Ok(path) = std::env::var("SEMA_LLM_CASSETTE") {
+        if !path.is_empty() {
+            if unrestricted {
                 let mode = std::env::var("SEMA_LLM_CASSETTE_MODE")
                     .map(|s| crate::cassette::CassetteMode::parse(&s))
                     .unwrap_or(crate::cassette::CassetteMode::Auto);
                 let cassette =
                     crate::cassette::Cassette::load(std::path::PathBuf::from(path), mode);
                 install_cassette(cassette);
+            } else {
+                eprintln!(
+                    "warning: ignoring SEMA_LLM_CASSETTE in restricted/sandboxed interpreter"
+                );
             }
         }
     }

@@ -170,6 +170,17 @@ impl sema_core::runtime::CompletionDecoder for BatchDecoder {
     }
 }
 
+fn reject_if_strict_replay(op: &str) -> Result<(), SemaError> {
+    if let Some(scope) = current_cassette_scope() {
+        if scope.borrow().mode == crate::cassette::CassetteMode::Replay {
+            return Err(SemaError::Llm(format!(
+                "{op}: not supported in strict cassette replay mode (use async/map with llm/complete)"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn register(env: &Env) {
     // The public `llm/pmap` is a prelude dispatcher. Runtime tasks compose
     // structural `map` + `llm/batch`; host callback entry routes here so the
@@ -225,6 +236,7 @@ pub(super) fn register(env: &Env) {
             })
             .collect::<Vec<_>>();
 
+        reject_if_strict_replay("llm/pmap")?;
         let (responses, provider_name) = with_provider(|provider| {
             let requests = resolve_batch_models(provider, requests)?;
             Ok((
@@ -308,6 +320,8 @@ pub(super) fn register(env: &Env) {
                 req
             })
             .collect();
+
+        reject_if_strict_replay("llm/batch")?;
 
         // ── Runtime path ────────────────────────────────────────────────────
         //

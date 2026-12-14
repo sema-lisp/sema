@@ -67,13 +67,21 @@ pub(super) fn do_complete(mut request: ChatRequest) -> Result<Completion, SemaEr
     }
     // User :tags / :metadata for this call (auto-tags are derived inside the span).
     apply_call_telemetry_llm(&span);
-    let cache_enabled = CACHE_ENABLED.with(|c| c.get());
+    let cassette_scope = current_cassette_scope();
+    let cache_enabled = CACHE_ENABLED.with(|c| c.get())
+        && !cassette_scope
+            .as_ref()
+            .is_some_and(|s| s.borrow().mode == crate::cassette::CassetteMode::Replay);
     if !cache_enabled {
         return run_completion(request, &span);
     }
     // Keep request.model unchanged so fallback entries can apply their own model.
     let key_model = if request.model.is_empty() {
-        primary_model_for_cache()?
+        match primary_model_for_cache() {
+            Ok(model) => model,
+            Err(_) if cassette_scope.is_some() => return run_completion(request, &span),
+            Err(e) => return Err(e),
+        }
     } else {
         request.model.clone()
     };
@@ -292,33 +300,49 @@ pub(super) fn complete_offload_prep(mut request: ChatRequest) -> Result<Complete
     }
     apply_call_telemetry_llm(&span);
     // ── Cache lookup (hit → Inline, zero usage) ──────────────────────────
-    let cache_enabled = CACHE_ENABLED.with(|c| c.get());
+    let cassette_scope = current_cassette_scope();
+    let cache_enabled = CACHE_ENABLED.with(|c| c.get())
+        && !cassette_scope
+            .as_ref()
+            .is_some_and(|s| s.borrow().mode == crate::cassette::CassetteMode::Replay);
     let cache_key = if cache_enabled {
         let key_model = if request.model.is_empty() {
-            primary_model_for_cache()?
-        } else {
-            request.model.clone()
-        };
-        let mut key_request = request.clone();
-        key_request.model = key_model;
-        let key = compute_cache_key(&key_request);
-        // MEM-only probe on the VM thread — a mem hit short-circuits with ZERO usage
-        // exactly like `do_complete`. The DISK read is offloaded by the driver's
-        // cache-peek phase (so no fs touches the quantum), where the hit/miss counters
-        // are bumped once the disk result lands.
-        if let Some(cached) = load_cached_mem(&key) {
-            if is_cache_valid(&cached) {
-                enforce_stored_model_policy(&cached.provider, &cached.model, PolicySource::Cache)?;
-                CACHE_HITS.with(|c| c.set(c.get() + 1));
-                let resp = cache_hit_response(cached, key_request.model.clone());
-                let completion = Completion::new(resp, ResponseOrigin::CacheHit, "")
-                    .checked(PolicySource::Cache)?;
-                set_origin_response_telemetry(&span, &request, &completion);
-                drop(span);
-                return Ok(CompletePrep::Inline(completion));
+            match primary_model_for_cache() {
+                Ok(model) => Some(model),
+                Err(_) if cassette_scope.is_some() => None,
+                Err(e) => return Err(e),
             }
+        } else {
+            Some(request.model.clone())
+        };
+        if let Some(key_model) = key_model {
+            let mut key_request = request.clone();
+            key_request.model = key_model;
+            let key = compute_cache_key(&key_request);
+            // MEM-only probe on the VM thread — a mem hit short-circuits with ZERO usage
+            // exactly like `do_complete`. The DISK read is offloaded by the driver's
+            // cache-peek phase (so no fs touches the quantum), where the hit/miss counters
+            // are bumped once the disk result lands.
+            if let Some(cached) = load_cached_mem(&key) {
+                if is_cache_valid(&cached) {
+                    enforce_stored_model_policy(
+                        &cached.provider,
+                        &cached.model,
+                        PolicySource::Cache,
+                    )?;
+                    CACHE_HITS.with(|c| c.set(c.get() + 1));
+                    let resp = cache_hit_response(cached, key_request.model.clone());
+                    let completion = Completion::new(resp, ResponseOrigin::CacheHit, "")
+                        .checked(PolicySource::Cache)?;
+                    set_origin_response_telemetry(&span, &request, &completion);
+                    drop(span);
+                    return Ok(CompletePrep::Inline(completion));
+                }
+            }
+            Some(key)
+        } else {
+            None
         }
-        Some(key)
     } else {
         None
     };
@@ -326,7 +350,6 @@ pub(super) fn complete_offload_prep(mut request: ChatRequest) -> Result<Complete
     // ── Cassette decision (replay → Inline; miss → Err) ──────────────────
     // Keyed by the request as-is (no default-model resolution), matching
     // `run_completion`'s key so record/replay agree with the sync path.
-    let cassette_scope = current_cassette_scope();
     let cassette_decision = cassette_scope.as_ref().map(|scope| {
         let key = compute_cache_key(&request);
         (key.clone(), scope.borrow().decide(&key))

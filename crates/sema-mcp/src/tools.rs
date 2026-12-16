@@ -619,10 +619,11 @@ pub fn list_mcp_tools(
         .cloned()
         .collect();
     // 3. Discover User Defined deftool definitions in Interpreter
+    let mut user_tools = Vec::new();
     interpreter.global_env.iter_bindings(|_spur, val| {
         if let ValueViewRef::ToolDef(td) = val.view_ref() {
             if is_tool_allowed(&td.name, include_tools, exclude_tools) && is_exposed(td) {
-                tools.push(Tool {
+                user_tools.push(Tool {
                     name: td.name.clone(),
                     description: td.description.clone(),
                     input_schema: sema_core::value_to_json_schema(&td.parameters),
@@ -630,6 +631,8 @@ pub fn list_mcp_tools(
             }
         }
     });
+    user_tools.sort_by(|a, b| a.name.cmp(&b.name));
+    tools.extend(user_tools);
 
     tools
 }

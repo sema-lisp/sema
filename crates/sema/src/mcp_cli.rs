@@ -77,9 +77,20 @@ pub(crate) fn run(
     });
     let session = McpSession::new(interpreter, options).map_err(|e| e.to_string())?;
     if args.check {
-        serde_json::to_writer_pretty(std::io::stdout().lock(), &session.list_tools(interpreter))
-            .map_err(|e| e.to_string())?;
-        println!();
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        if let Err(e) = serde_json::to_writer_pretty(&mut out, &session.list_tools(interpreter)) {
+            if e.io_error_kind() == Some(std::io::ErrorKind::BrokenPipe) {
+                return Ok(());
+            }
+            return Err(e.to_string());
+        }
+        if let Err(e) = writeln!(&mut out) {
+            if e.kind() == std::io::ErrorKind::BrokenPipe {
+                return Ok(());
+            }
+            return Err(e.to_string());
+        }
         Ok(())
     } else {
         session.serve_stdio(interpreter).map_err(|e| e.to_string())

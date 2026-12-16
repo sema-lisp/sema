@@ -548,6 +548,7 @@ fn append_error_output(s: &str) {
 /// program would still push an (empty) line into `OUTPUT` forever.
 fn flush_line() {
     if driver::promise_driven_root_active() {
+        sema_core::write_stdout("\n");
         return;
     }
     let line = LINE_BUF.with(|b| {

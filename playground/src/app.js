@@ -520,14 +520,10 @@ async function main() {
     try {
       await initWorker();
       workerActive = true;
-      // Stream the worker's output lines into the pane live as they're produced.
-      setWorkerOutputHandler((line) => {
-        const div = document.createElement('div');
-        div.className = 'output-line';
-        div.setAttribute('data-testid', 'output-line');
-        div.textContent = line;
-        outputEl.appendChild(div);
-        outputEl.scrollTop = outputEl.scrollHeight;
+      // Stream the worker's output fragments into the pane live, preserving
+      // partial writes (`display`) on the same line until a newline arrives.
+      setWorkerOutputHandler((chunk) => {
+        appendOutputChunk(chunk);
       });
     } catch (e) {
       console.warn('worker eval unavailable, using main thread:', e);
@@ -562,6 +558,37 @@ async function main() {
 // ── Run ──
 
 const outputEl = document.getElementById('output');
+let currentOutputLine = null;
+
+function clearOutputPane() {
+  outputEl.innerHTML = '';
+  currentOutputLine = null;
+}
+
+function appendOutputChunk(chunk) {
+  const parts = String(chunk).split('\n');
+  for (let i = 0; i < parts.length; i++) {
+    if (i > 0) {
+      if (!currentOutputLine) {
+        currentOutputLine = document.createElement('div');
+        currentOutputLine.className = 'output-line';
+        currentOutputLine.setAttribute('data-testid', 'output-line');
+        outputEl.appendChild(currentOutputLine);
+      }
+      currentOutputLine = null;
+    }
+    if (parts[i].length > 0) {
+      if (!currentOutputLine) {
+        currentOutputLine = document.createElement('div');
+        currentOutputLine.className = 'output-line';
+        currentOutputLine.setAttribute('data-testid', 'output-line');
+        outputEl.appendChild(currentOutputLine);
+      }
+      currentOutputLine.textContent += parts[i];
+    }
+  }
+  outputEl.scrollTop = outputEl.scrollHeight;
+}
 
 async function run() {
   if (!interp) return;
@@ -585,7 +612,7 @@ async function run() {
     statusEl.className = 'status-text status-loading';
     // Clear now so streamed output lines (see setWorkerOutputHandler) land in a
     // fresh pane and appear live as the program runs.
-    outputEl.innerHTML = '';
+    clearOutputPane();
   } else {
     runBtn.disabled = true;
   }
@@ -639,7 +666,7 @@ async function run() {
   // was cleared at run start), so we only append the value/error + timing here.
   // On the main-thread path output is batched, so clear and render it now.
   if (!usingWorker) {
-    outputEl.innerHTML = '';
+    clearOutputPane();
     if (result.output && result.output.length > 0) {
       for (const line of result.output) {
         const div = document.createElement('div');

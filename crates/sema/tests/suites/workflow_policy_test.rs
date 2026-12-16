@@ -676,6 +676,58 @@ fn tool_error_denial_runs_allowed_siblings_without_journaling_denied_call() {
 }
 
 #[test]
+fn authorize_tool_call_is_never_asked_about_a_policy_denied_call() {
+    let base = temp_run_dir("policy-authorize");
+    let marker = base.join("allowed-marker");
+    let asked = base.join("asked.log");
+    let src = format!(
+        r#"
+        {BATCH_TOOLS}
+        (defpolicy safe
+          {{:models {{:default :deny :allow ["fake/fake-model"]}}
+            :tools {{:default :deny
+                     :allow {{"allowed-tool" {{}}}}
+                     :deny ["blocked-tool"]
+                     :on-deny :tool-error}}}})
+        (defagent coder
+          {{:model "fake-model" :tools [allowed-tool blocked-tool] :max-turns 5}})
+        (defworkflow guarded "authorize" {{:policy safe}}
+          (phase "Run")
+          (agent/run coder "go"
+            {{:authorize-tool-call
+              (lambda (call)
+                (file/append "{asked}" (string-append (:tool-call-id call) "\n"))
+                :allow)}})
+          {{:status :success}})
+        "#,
+        asked = asked.to_string_lossy()
+    );
+    let out = run_workflow(
+        &src,
+        batched_tool_provider(marker.to_string_lossy().as_ref()),
+        RunOpts::fresh("wf_policy_authorize", &base),
+    );
+
+    assert_eq!(out.result["status"], "success");
+    assert!(marker.exists(), "the allowed call still runs after :allow");
+    assert_eq!(
+        std::fs::read_to_string(&asked).expect("authorizer ran for the allowed call"),
+        "allowed_1\n",
+        "the policy-denied call must never reach the authorizer"
+    );
+    let denied = out
+        .recorder
+        .requests()
+        .iter()
+        .flat_map(|request| request.messages.to_vec())
+        .find(|message| message.tool_call_id.as_deref() == Some("blocked_1"))
+        .expect("the denied call keeps its policy tool result");
+    assert!(denied.content.to_text().contains("was blocked"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
 fn direct_tool_invoke_is_gated_before_the_handler() {
     let base = temp_run_dir("policy-direct-tool");
     let marker = base.join("direct-marker");

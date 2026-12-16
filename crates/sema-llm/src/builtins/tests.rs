@@ -197,6 +197,7 @@ fn exec_tools_continuation_traces_its_value_edges() {
         token: 1,
         tools: vec![Value::int(1), Value::int(2)],
         on_tool_call: Some(Value::int(3)),
+        authorize_tool_call: None,
         remaining: std::collections::VecDeque::new(),
         denied: BTreeMap::new(),
         active: None,
@@ -210,6 +211,7 @@ fn exec_tools_continuation_traces_its_value_edges() {
         pending_error: None,
         validation_steps: VecDeque::new(),
         validation_errors: Vec::new(),
+        authorization_request: None,
         args_value: Value::int(7),
         args_json: "{}".into(),
         span: None,
@@ -230,6 +232,13 @@ fn exec_tools_continuation_traces_its_value_edges() {
     // No callback → one fewer edge.
     cont.on_tool_call = None;
     assert_eq!(edges(&cont), 8);
+    // Authorizer callback + pending authorization request → two more edges.
+    cont.authorize_tool_call = Some(Value::int(10));
+    cont.active
+        .as_mut()
+        .expect("active call")
+        .authorization_request = Some(Value::int(11));
+    assert_eq!(edges(&cont), 10);
 }
 
 fn usage(prompt: u32, completion: u32) -> Usage {

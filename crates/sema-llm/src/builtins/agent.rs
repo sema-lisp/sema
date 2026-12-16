@@ -106,6 +106,9 @@ pub(super) struct AgentLoopState {
     system: Option<String>,
     reasoning_effort: Option<String>,
     on_tool_call: Option<Value>,
+    /// The `:authorize-tool-call` callback: asked once per call, after validation
+    /// and before the handler runs. Only the keyword `:allow` lets the handler run.
+    authorize_tool_call: Option<Value>,
     on_text: Option<Value>,
     round: usize,
     max_rounds: usize,
@@ -307,6 +310,7 @@ pub(super) fn agent_begin(args: &[Value]) -> Result<Value, SemaError> {
     let on_text = opts
         .as_ref()
         .and_then(|o| o.get(&Value::keyword("on-text")).cloned());
+    let authorize_tool_call = authorize_option(opts.as_deref())?;
     let reasoning_effort = opts.as_ref().and_then(|o| o.opt_name("reasoning-effort"));
 
     // :session — seed history + conversation-id from a prior Conversation.
@@ -427,6 +431,7 @@ pub(super) fn agent_begin(args: &[Value]) -> Result<Value, SemaError> {
         system,
         reasoning_effort,
         on_tool_call,
+        authorize_tool_call,
         on_text,
         round: 0,
         max_rounds: agent.max_turns,
@@ -562,7 +567,8 @@ pub(super) fn chat_begin(args: &[Value]) -> Result<Value, SemaError> {
         system,
         reasoning_effort,
         on_tool_call,
-        on_text: None, // llm/chat doesn't stream
+        authorize_tool_call: None, // llm/chat has no per-call authorization hook
+        on_text: None,             // llm/chat doesn't stream
         round: 0,
         max_rounds: max_tool_rounds,
         consecutive_errors: 0,
@@ -731,15 +737,24 @@ pub(super) fn agent_step(ctx: &EvalContext, token: u64) -> sema_core::runtime::N
 pub(super) fn agent_exec_tools(ctx: &EvalContext, token: u64) -> sema_core::runtime::NativeResult {
     use sema_core::runtime::NativeOutcome;
     // Short-borrow: copy out the pending calls + tool set + callback, then drop.
-    let (pending, tools, on_tool_call): (Vec<ToolCall>, Vec<Value>, Option<Value>) = AGENT_RUNS
-        .with(|r| {
-            let mut slab = r.borrow_mut();
-            let st = slab
-                .get_mut(&token)
-                .ok_or_else(|| SemaError::Llm("agent-run handle not found".to_string()))?;
-            let pending = std::mem::take(&mut st.pending_tool_calls);
-            Ok::<_, SemaError>((pending, st.tools.clone(), st.on_tool_call.clone()))
-        })?;
+    let (pending, tools, on_tool_call, authorize): (
+        Vec<ToolCall>,
+        Vec<Value>,
+        Option<Value>,
+        Option<Value>,
+    ) = AGENT_RUNS.with(|r| {
+        let mut slab = r.borrow_mut();
+        let st = slab
+            .get_mut(&token)
+            .ok_or_else(|| SemaError::Llm("agent-run handle not found".to_string()))?;
+        let pending = std::mem::take(&mut st.pending_tool_calls);
+        Ok::<_, SemaError>((
+            pending,
+            st.tools.clone(),
+            st.on_tool_call.clone(),
+            st.authorize_tool_call.clone(),
+        ))
+    })?;
     let denied = preflight_tool_calls(&pending, &tools)?;
 
     // Cooperative runtime path (Task 04/06): a tool handler may SUSPEND (e.g.
@@ -753,7 +768,14 @@ pub(super) fn agent_exec_tools(ctx: &EvalContext, token: u64) -> sema_core::runt
     // per-tool OTel span + `:on-tool-call` start/end events + correlated tool
     // results (with the same error-recovery) the synchronous `run_tool_loop` does.
     if sema_core::in_runtime_quantum() {
-        return exec_tools_cooperative_start(token, tools, on_tool_call, pending, denied);
+        return exec_tools_cooperative_start(
+            token,
+            tools,
+            on_tool_call,
+            authorize,
+            pending,
+            denied,
+        );
     }
 
     for tc in &pending {
@@ -764,11 +786,8 @@ pub(super) fn agent_exec_tools(ctx: &EvalContext, token: u64) -> sema_core::runt
         let args_value = sema_core::json_to_value(&tc.arguments);
 
         if let Some(callback) = on_tool_call.as_ref() {
-            let mut event_map = BTreeMap::new();
-            event_map.insert(Value::keyword("event"), Value::string("start"));
-            event_map.insert(Value::keyword("tool"), Value::string(&tc.name));
-            event_map.insert(Value::keyword("args"), args_value.clone());
-            let _ = sema_core::call_callback(ctx, callback, &[Value::map(event_map)]);
+            let event = tool_event_map("start", tc, &args_value, None);
+            let _ = sema_core::call_callback(ctx, callback, &[event]);
         }
 
         let start_time = std::time::Instant::now();
@@ -777,7 +796,14 @@ pub(super) fn agent_exec_tools(ctx: &EvalContext, token: u64) -> sema_core::runt
             (td.name == tc.name).then(|| td.description.clone())
         });
         let tspan = sema_otel::tool_span(&tc.name, &tc.id, tool_desc.as_deref());
-        let (result, is_error) = match execute_tool_call(ctx, &tools, &tc.name, &tc.arguments) {
+        let (result, is_error) = match execute_tool_call(
+            ctx,
+            &tools,
+            &tc.id,
+            &tc.name,
+            &tc.arguments,
+            authorize.as_ref(),
+        ) {
             Ok(r) => (r, false),
             Err(e) => (format!("Error: {e}"), true),
         };
@@ -792,19 +818,13 @@ pub(super) fn agent_exec_tools(ctx: &EvalContext, token: u64) -> sema_core::runt
         let duration_ms = start_time.elapsed().as_millis() as i64;
 
         if let Some(callback) = on_tool_call.as_ref() {
-            let mut event_map = BTreeMap::new();
-            event_map.insert(Value::keyword("event"), Value::string("end"));
-            event_map.insert(Value::keyword("tool"), Value::string(&tc.name));
-            event_map.insert(Value::keyword("args"), args_value);
-            let result_preview = if result.len() > 200 {
-                format!("{}...", sema_core::truncate_chars(&result, 200))
-            } else {
-                result.clone()
-            };
-            event_map.insert(Value::keyword("result"), Value::string(&result_preview));
-            event_map.insert(Value::keyword("error"), Value::bool(is_error));
-            event_map.insert(Value::keyword("duration-ms"), Value::int(duration_ms));
-            let _ = sema_core::call_callback(ctx, callback, &[Value::map(event_map)]);
+            let event = tool_event_map(
+                "end",
+                tc,
+                &args_value,
+                Some((&result, is_error, duration_ms)),
+            );
+            let _ = sema_core::call_callback(ctx, callback, &[event]);
         }
 
         // Re-borrow to push the correlated result + update the error counter.
@@ -857,6 +877,10 @@ pub(super) enum ToolPhase {
     /// Resuming from the `:on-tool-call` "start" event callback: its return value is
     /// ignored; next, open the tool span and validate the call.
     StartEvent,
+    /// Resuming from the `:authorize-tool-call` callback. `:allow` dispatches the
+    /// handler. Any other value, or a callback error, settles the call as a failed
+    /// tool result and the handler never runs.
+    Authorize,
     /// Resuming from the tool handler itself: its `Returned`/`Failed` becomes the
     /// tool result fed back to the model.
     Handler,
@@ -876,6 +900,9 @@ pub(super) struct ActiveCall {
     pub(super) pending_error: Option<String>,
     pub(super) validation_steps: VecDeque<ExtractionValidationStep>,
     pub(super) validation_errors: Vec<String>,
+    /// The request map passed to `:authorize-tool-call`, built before dispatch when
+    /// an authorizer is set.
+    pub(super) authorization_request: Option<Value>,
     /// The call arguments as a Sema value (passed to both `:on-tool-call` events).
     pub(super) args_value: Value,
     /// The call arguments as JSON (for the tool span's content-gated I/O).
@@ -896,6 +923,8 @@ pub(super) struct ExecToolsContinuation {
     pub(super) tools: Vec<Value>,
     /// The `:on-tool-call` callback (workflow journaling / user observer), or `None`.
     pub(super) on_tool_call: Option<Value>,
+    /// The `:authorize-tool-call` callback, or `None`.
+    pub(super) authorize_tool_call: Option<Value>,
     /// Tool calls not yet dispatched (front = next).
     pub(super) remaining: std::collections::VecDeque<ToolCall>,
     pub(super) denied: BTreeMap<String, String>,
@@ -913,8 +942,14 @@ impl sema_core::runtime::Trace for ExecToolsContinuation {
         if let Some(cb) = &self.on_tool_call {
             sink(GcEdge::Value(cb));
         }
+        if let Some(cb) = &self.authorize_tool_call {
+            sink(GcEdge::Value(cb));
+        }
         if let Some(active) = &self.active {
             sink(GcEdge::Value(&active.args_value));
+            if let Some(request) = &active.authorization_request {
+                sink(GcEdge::Value(request));
+            }
             if let Some((handler, args)) = &active.pending_handler {
                 sink(GcEdge::Value(handler));
                 for arg in args {
@@ -945,6 +980,7 @@ pub(super) fn tool_event_map(
 ) -> Value {
     let mut m = BTreeMap::new();
     m.insert(Value::keyword("event"), Value::string(event));
+    m.insert(Value::keyword("tool-call-id"), Value::string(&tc.id));
     m.insert(Value::keyword("tool"), Value::string(&tc.name));
     m.insert(Value::keyword("args"), args_value.clone());
     if let Some((result_str, is_error, duration_ms)) = result {
@@ -1036,7 +1072,7 @@ impl ExecToolsContinuation {
             .expect("active call after validation")
             .validation_errors;
         if errors.is_empty() {
-            return self.dispatch_handler();
+            return self.authorize_or_dispatch();
         }
 
         let active = self.active.as_ref().expect("invalid active call");
@@ -1060,6 +1096,26 @@ impl ExecToolsContinuation {
         Ok(NativeOutcome::Call(NativeCall {
             callable: callback,
             args: vec![event],
+            continuation: self,
+        }))
+    }
+
+    /// Ask `:authorize-tool-call` about the validated call, resuming into
+    /// `Authorize`. Without an authorizer the handler is dispatched directly.
+    fn authorize_or_dispatch(mut self: Box<Self>) -> sema_core::runtime::NativeResult {
+        use sema_core::runtime::{NativeCall, NativeOutcome};
+        let Some(callable) = self.authorize_tool_call.clone() else {
+            return self.dispatch_handler();
+        };
+        let request = self
+            .active
+            .as_mut()
+            .and_then(|active| active.authorization_request.take())
+            .expect("authorization request built before dispatch");
+        self.phase = ToolPhase::Authorize;
+        Ok(NativeOutcome::Call(NativeCall {
+            callable,
+            args: vec![request],
             continuation: self,
         }))
     }
@@ -1095,14 +1151,22 @@ impl ExecToolsContinuation {
         }
         let args_value = sema_core::json_to_value(&tc.arguments);
         let prepared = prepare_tool_call_cooperative(&self.tools, &tc.name, &tc.arguments);
-        let (pending_handler, pending_error, validation_steps) = match prepared {
-            Ok(prepared) => (
-                Some((prepared.handler, prepared.args)),
-                None,
-                prepared.validation_steps,
-            ),
-            Err(error) => (None, Some(format!("Error: {error}")), VecDeque::new()),
-        };
+        let (pending_handler, pending_error, validation_steps, authorization_request) =
+            match prepared {
+                Ok(prepared) => {
+                    let request = self
+                        .authorize_tool_call
+                        .as_ref()
+                        .map(|_| authorization_request(&tc, prepared.effective_args));
+                    (
+                        Some((prepared.handler, prepared.args)),
+                        None,
+                        prepared.validation_steps,
+                        request,
+                    )
+                }
+                Err(error) => (None, Some(format!("Error: {error}")), VecDeque::new(), None),
+            };
         let args_json = serde_json::to_string(&tc.arguments).unwrap_or_default();
         self.active = Some(ActiveCall {
             tc,
@@ -1110,6 +1174,7 @@ impl ExecToolsContinuation {
             pending_error,
             validation_steps,
             validation_errors: Vec::new(),
+            authorization_request,
             args_value,
             args_json,
             span: None,
@@ -1205,6 +1270,33 @@ impl sema_core::runtime::NativeContinuation for ExecToolsContinuation {
             // The "start" event settled (return value ignored, and a callback failure
             // must not abort the tool round) — now open the span and validate.
             ToolPhase::StartEvent => self.begin_tool_work(),
+            // The authorizer settled. Only `:allow` reaches the handler. The result
+            // text is the same for every refusal so model history never carries the
+            // callback's error details.
+            ToolPhase::Authorize => {
+                let allowed = match input {
+                    ResumeInput::Returned(value) => is_allow_decision(&value),
+                    ResumeInput::Failed(_) => false,
+                    ResumeInput::Cancelled(_) => unreachable!("handled above"),
+                    ResumeInput::Runtime(_) => {
+                        return Err(SemaError::eval(
+                            "agent tool authorization received an unexpected runtime response",
+                        ))
+                    }
+                };
+                if allowed {
+                    self.dispatch_handler()
+                } else {
+                    let name = self
+                        .active
+                        .as_ref()
+                        .expect("active call after authorization")
+                        .tc
+                        .name
+                        .clone();
+                    self.complete_tool_call(format!("Error: {}", authorization_denied(&name)), true)
+                }
+            }
             // The handler settled: its value/error is the tool result.
             ToolPhase::Handler => {
                 let (result, is_error) = match input {
@@ -1240,6 +1332,7 @@ pub(super) fn exec_tools_cooperative_start(
     token: u64,
     tools: Vec<Value>,
     on_tool_call: Option<Value>,
+    authorize_tool_call: Option<Value>,
     pending: Vec<ToolCall>,
     denied: BTreeMap<String, String>,
 ) -> sema_core::runtime::NativeResult {
@@ -1247,6 +1340,7 @@ pub(super) fn exec_tools_cooperative_start(
         token,
         tools,
         on_tool_call,
+        authorize_tool_call,
         remaining: pending.into(),
         denied,
         active: None,
@@ -1407,6 +1501,7 @@ pub(super) fn run_tool_loop(
     tool_schemas: &[ToolSchema],
     max_rounds: usize,
     on_tool_call: Option<&Value>,
+    authorize_tool_call: Option<&Value>,
     on_text: Option<&Value>,
     agent_name: Option<&str>,
     ids: ConvScope,
@@ -1515,11 +1610,8 @@ pub(super) fn run_tool_loop(
 
             // Fire "start" event
             if let Some(callback) = on_tool_call {
-                let mut event_map = BTreeMap::new();
-                event_map.insert(Value::keyword("event"), Value::string("start"));
-                event_map.insert(Value::keyword("tool"), Value::string(&tc.name));
-                event_map.insert(Value::keyword("args"), args_value.clone());
-                let _ = sema_core::call_callback(ctx, callback, &[Value::map(event_map)]);
+                let event = tool_event_map("start", tc, &args_value, None);
+                let _ = sema_core::call_callback(ctx, callback, &[event]);
             }
 
             let start_time = std::time::Instant::now();
@@ -1533,7 +1625,14 @@ pub(super) fn run_tool_loop(
             // A failing or invalid tool call must NOT abort the whole agent run.
             // Capture the error as the tool result and feed it back so the model
             // can self-correct (bounded by MAX_CONSECUTIVE_TOOL_ERRORS / max_rounds).
-            let (result, is_error) = match execute_tool_call(ctx, tools, &tc.name, &tc.arguments) {
+            let (result, is_error) = match execute_tool_call(
+                ctx,
+                tools,
+                &tc.id,
+                &tc.name,
+                &tc.arguments,
+                authorize_tool_call,
+            ) {
                 Ok(r) => {
                     consecutive_errors = 0;
                     (r, false)
@@ -1557,22 +1656,13 @@ pub(super) fn run_tool_loop(
 
             // Fire "end" event
             if let Some(callback) = on_tool_call {
-                let mut event_map = BTreeMap::new();
-                event_map.insert(Value::keyword("event"), Value::string("end"));
-                event_map.insert(Value::keyword("tool"), Value::string(&tc.name));
-                event_map.insert(Value::keyword("args"), args_value);
-                // Truncate result for the callback to avoid huge payloads.
-                // Use char-boundary truncation: a byte slice (`&result[..200]`)
-                // panics when byte 200 lands inside a multi-byte character.
-                let result_preview = if result.len() > 200 {
-                    format!("{}...", sema_core::truncate_chars(&result, 200))
-                } else {
-                    result.clone()
-                };
-                event_map.insert(Value::keyword("result"), Value::string(&result_preview));
-                event_map.insert(Value::keyword("error"), Value::bool(is_error));
-                event_map.insert(Value::keyword("duration-ms"), Value::int(duration_ms));
-                let _ = sema_core::call_callback(ctx, callback, &[Value::map(event_map)]);
+                let event = tool_event_map(
+                    "end",
+                    tc,
+                    &args_value,
+                    Some((&result, is_error, duration_ms)),
+                );
+                let _ = sema_core::call_callback(ctx, callback, &[event]);
             }
 
             // Correlated tool result — keyed by the call id and tool name — rather
@@ -1612,11 +1702,17 @@ pub(super) fn run_tool_loop(
 }
 
 /// Execute a tool call by finding the handler and invoking it.
+///
+/// Order: resolve the tool, validate the arguments, ask `authorize_tool_call` (when
+/// set), then run the handler. A refusal is an `Err`, so the caller feeds it back to
+/// the model as a failed tool result.
 pub(super) fn execute_tool_call(
     ctx: &EvalContext,
     tools: &[Value],
+    id: &str,
     name: &str,
     arguments: &serde_json::Value,
+    authorize_tool_call: Option<&Value>,
 ) -> Result<String, SemaError> {
     // Find the tool definition
     let tool_def = tools
@@ -1643,11 +1739,108 @@ pub(super) fn execute_tool_call(
         )));
     }
 
+    if let Some(authorize) = authorize_tool_call {
+        let request = authorization_request(
+            &ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments: arguments.clone(),
+                thought_signature: None,
+            },
+            effective_tool_args(&tool_def.parameters, arguments, &tool_def.handler),
+        );
+        let decision = sema_core::call_callback(ctx, authorize, &[request]);
+        if !matches!(&decision, Ok(value) if is_allow_decision(value)) {
+            return Err(SemaError::Llm(authorization_denied(name)));
+        }
+    }
+
     // Convert JSON arguments to Sema values and call the handler
     let sema_args = json_args_to_sema(&tool_def.parameters, arguments, &tool_def.handler);
     let result = sema_core::call_callback(ctx, &tool_def.handler, &sema_args)?;
 
     Ok(stringify_tool_result(result))
+}
+
+/// Read `:authorize-tool-call` from the run options. A value that cannot be called
+/// is an error at run start, so a typo never leaves tools running unchecked.
+pub(super) fn authorize_option(
+    opts: Option<&BTreeMap<Value, Value>>,
+) -> Result<Option<Value>, SemaError> {
+    let Some(callback) = opts.and_then(|o| o.get(&Value::keyword("authorize-tool-call"))) else {
+        return Ok(None);
+    };
+    if callback.is_nil() {
+        return Ok(None);
+    }
+    if callback.is_lambda() || callback.is_native_fn() || callback.as_multimethod_rc().is_some() {
+        Ok(Some(callback.clone()))
+    } else {
+        Err(SemaError::type_error(
+            ":authorize-tool-call function",
+            callback.type_name(),
+        ))
+    }
+}
+
+/// The text fed back to the model when a call is refused. It is the same for a
+/// `:deny`, an unexpected value, and a callback error, so no callback detail
+/// reaches model history.
+pub(super) fn authorization_denied(tool: &str) -> String {
+    format!("tool call to '{tool}' was not authorized")
+}
+
+/// Only the keyword `:allow` lets the handler run.
+pub(super) fn is_allow_decision(value: &Value) -> bool {
+    value.as_keyword().as_deref() == Some("allow")
+}
+
+/// The map passed to `:authorize-tool-call`: `:tool-call-id`, `:tool`, `:args`.
+pub(super) fn authorization_request(tc: &ToolCall, effective_args: Value) -> Value {
+    let mut m = BTreeMap::new();
+    m.insert(Value::keyword("tool-call-id"), Value::string(&tc.id));
+    m.insert(Value::keyword("tool"), Value::string(&tc.name));
+    m.insert(Value::keyword("args"), effective_args);
+    Value::map(m)
+}
+
+/// The arguments the handler receives, as a keyword map. A parameter the model
+/// omitted takes its declared `:default`. A parameter with neither a value nor a
+/// default is left out, and the handler sees nil for it. Keys outside the schema
+/// are dropped, as they are when the handler is called.
+pub(super) fn effective_tool_args(
+    params: &Value,
+    arguments: &serde_json::Value,
+    handler: &Value,
+) -> Value {
+    let serde_json::Value::Object(json_obj) = arguments else {
+        return sema_core::json_to_value(arguments);
+    };
+    let names: Vec<String> = match handler_param_names(handler) {
+        Some(names) => names.iter().map(|name| resolve(*name)).collect(),
+        None => match params.as_map_rc() {
+            Some(param_map) => param_map
+                .keys()
+                .map(|k| {
+                    k.as_keyword()
+                        .or_else(|| k.as_str().map(|s| s.to_string()))
+                        .unwrap_or_else(|| k.to_string())
+                })
+                .collect(),
+            None => return sema_core::json_to_value(arguments),
+        },
+    };
+    let mut map = BTreeMap::new();
+    for name in names {
+        let value = json_obj
+            .get(&name)
+            .map(sema_core::json_to_value)
+            .or_else(|| param_default(params, &name));
+        if let Some(value) = value {
+            map.insert(Value::keyword(&name), value);
+        }
+    }
+    Value::map(map)
 }
 
 /// Convert a tool handler's return value to the string sent back to the model.
@@ -1777,6 +1970,9 @@ impl sema_core::runtime::NativeContinuation for ToolInvokeContinuation {
 pub(super) struct CooperativeToolCall {
     handler: Value,
     args: Vec<Value>,
+    /// The arguments the handler receives, as a keyword map (see
+    /// [`effective_tool_args`]).
+    effective_args: Value,
     validation_steps: VecDeque<ExtractionValidationStep>,
 }
 
@@ -1802,6 +1998,7 @@ pub(super) fn prepare_tool_call_cooperative(
     Ok(CooperativeToolCall {
         handler: tool_def.handler.clone(),
         args,
+        effective_args: effective_tool_args(&tool_def.parameters, arguments, &tool_def.handler),
         validation_steps,
     })
 }
@@ -1895,6 +2092,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
         let on_tool_call = opts
             .as_ref()
             .and_then(|o| o.get(&Value::keyword("on-tool-call")).cloned());
+        let authorize_tool_call = authorize_option(opts.as_deref())?;
 
         // Optional streaming hook: called with each assistant text delta so a TUI
         // can render the reply live. Absent → non-streaming (unchanged) behavior.
@@ -2017,6 +2215,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
             &tool_schemas,
             agent.max_turns,
             on_tool_call.as_ref(),
+            authorize_tool_call.as_ref(),
             on_text.as_ref(),
             Some(&agent.name),
             conv_scope,

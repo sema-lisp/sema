@@ -155,9 +155,42 @@ fn deny_skips_the_handler_and_the_run_continues() {
         assert_eq!(field(&value, "calls").as_int(), Some(0), "{mode:?}");
         assert_eq!(text(&field(&field(&value, "answer"), "response")), "done");
         let denied = tool_result(&recorder, "c1");
+        assert_eq!(
+            denied, "Error: LLM error: tool call to 'greet' was not authorized",
+            "{mode:?}"
+        );
+    }
+}
+
+#[test]
+#[serial]
+fn five_consecutive_denials_abort_the_run() {
+    for mode in LOOPS {
+        let fake = FakeProvider::builder("fake")
+            .model("fake-model")
+            .tool_calls(vec![
+                call("d1", "greet", serde_json::json!({"name": "1"})),
+                call("d2", "greet", serde_json::json!({"name": "2"})),
+                call("d3", "greet", serde_json::json!({"name": "3"})),
+                call("d4", "greet", serde_json::json!({"name": "4"})),
+                call("d5", "greet", serde_json::json!({"name": "5"})),
+            ])
+            .reply("unreachable")
+            .build();
+        let src = format!(
+            r#"{GREET_AGENT}
+            (agent/run bot "go" {{:authorize-tool-call (lambda (call) :deny)}})"#
+        );
+        let (result, recorder) = run(mode, &src, fake);
+        let error = result.expect_err("five consecutive denials must abort");
         assert!(
-            denied.contains("tool call to 'greet' was not authorized"),
-            "{mode:?}: {denied}"
+            error.to_string().contains("5 consecutive tool errors"),
+            "{mode:?}: {error}"
+        );
+        assert_eq!(
+            recorder.call_count(),
+            1,
+            "{mode:?}: no second provider round after abort"
         );
     }
 }

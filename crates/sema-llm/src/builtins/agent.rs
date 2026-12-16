@@ -1294,7 +1294,8 @@ impl sema_core::runtime::NativeContinuation for ExecToolsContinuation {
                         .tc
                         .name
                         .clone();
-                    self.complete_tool_call(format!("Error: {}", authorization_denied(&name)), true)
+                    let error = SemaError::Llm(authorization_denied(&name));
+                    self.complete_tool_call(format!("Error: {error}"), true)
                 }
             }
             // The handler settled: its value/error is the tool result.

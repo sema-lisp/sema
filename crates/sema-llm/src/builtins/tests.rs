@@ -232,6 +232,13 @@ fn exec_tools_continuation_traces_its_value_edges() {
     // No callback → one fewer edge.
     cont.on_tool_call = None;
     assert_eq!(edges(&cont), 8);
+    // Authorizer callback + pending authorization request → two more edges.
+    cont.authorize_tool_call = Some(Value::int(10));
+    cont.active
+        .as_mut()
+        .expect("active call")
+        .authorization_request = Some(Value::int(11));
+    assert_eq!(edges(&cont), 10);
 }
 
 fn usage(prompt: u32, completion: u32) -> Usage {

@@ -36,6 +36,7 @@ pub(crate) struct PromiseOutputEvent {
 /// Promise output sink, because several compatibility calls may overlap.
 pub(crate) struct PromiseOutputCapture {
     root: Cell<Option<u64>>,
+    partial: RefCell<String>,
     lines: RefCell<Vec<String>>,
 }
 
@@ -43,6 +44,7 @@ impl PromiseOutputCapture {
     fn new() -> Self {
         Self {
             root: Cell::new(None),
+            partial: RefCell::new(String::new()),
             lines: RefCell::new(Vec::new()),
         }
     }
@@ -52,12 +54,26 @@ impl PromiseOutputCapture {
     }
 
     pub(crate) fn take_lines(&self) -> Vec<String> {
+        let tail = std::mem::take(&mut *self.partial.borrow_mut());
+        if !tail.is_empty() {
+            self.lines.borrow_mut().push(tail);
+        }
         std::mem::take(&mut *self.lines.borrow_mut())
     }
 
     fn retain(&self, root: u64, text: String) {
-        if self.root.get() == Some(root) {
-            self.lines.borrow_mut().push(text);
+        if self.root.get() != Some(root) {
+            return;
+        }
+        let mut partial = self.partial.borrow_mut();
+        let mut lines = self.lines.borrow_mut();
+        let mut parts = text.split('\n');
+        if let Some(first) = parts.next() {
+            partial.push_str(first);
+            for next in parts {
+                lines.push(std::mem::take(&mut *partial));
+                partial.push_str(next);
+            }
         }
     }
 }
@@ -168,5 +184,16 @@ mod tests {
 
         assert_eq!(a.take_lines(), ["a"]);
         assert_eq!(b.take_lines(), ["b"]);
+    }
+
+    #[test]
+    fn captures_buffer_partial_writes_until_newline() {
+        let cap = PromiseOutputCapture::new();
+        cap.set_root(1);
+        cap.retain(1, "a".to_string());
+        cap.retain(1, "b".to_string());
+        cap.retain(1, "\n".to_string());
+        cap.retain(1, "c\nd".to_string());
+        assert_eq!(cap.take_lines(), ["ab", "c", "d"]);
     }
 }

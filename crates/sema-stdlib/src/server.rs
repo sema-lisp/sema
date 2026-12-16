@@ -547,8 +547,6 @@ pub fn register(env: &sema_core::Env, sandbox: &sema_core::Sandbox) {
 
             // Also create a schema endpoint
             let schema_path = format!("/tools/{}/schema", tool_name);
-            let schema_json =
-                value_to_json_lossy_string(&param_schema).unwrap_or_else(|_| "{}".to_string());
             let tool_name_clone = tool_name.clone();
             let tool_desc = tool.description.clone();
             let schema_handler = Value::native_fn(sema_core::NativeFn::simple(
@@ -557,7 +555,7 @@ pub fn register(env: &sema_core::Env, sandbox: &sema_core::Sandbox) {
                     let mut body_map = BTreeMap::new();
                     body_map.insert(Value::string("name"), Value::string(&tool_name_clone));
                     body_map.insert(Value::string("description"), Value::string(&tool_desc));
-                    body_map.insert(Value::string("parameters"), Value::string(&schema_json));
+                    body_map.insert(Value::string("parameters"), param_schema.clone());
                     let body = value_to_json_lossy_string(&Value::map(body_map))
                         .unwrap_or_else(|_| "{}".to_string());
                     Ok(raw_response(

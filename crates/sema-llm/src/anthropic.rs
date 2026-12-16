@@ -1,7 +1,91 @@
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::provider::LlmProvider;
 use crate::types::{ChatRequest, ChatResponse, LlmError, MessageContent, ToolCall, Usage};
+
+fn is_valid_anthropic_tool_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Bidirectional mapping between Sema tool names (which may contain `/` such as
+/// `notebook/new`) and Anthropic-legal wire names (`^[a-zA-Z0-9_-]{1,128}$`).
+#[derive(Default)]
+struct ToolNameMap {
+    to_wire: HashMap<String, String>,
+    from_wire: HashMap<String, String>,
+}
+
+impl ToolNameMap {
+    fn from_request(request: &ChatRequest) -> Self {
+        let mut map = Self::default();
+        for t in &request.tools {
+            map.register(&t.name);
+        }
+        for m in &request.messages {
+            if let crate::types::MessageKind::AssistantWithToolCalls(_, tcs) = m.kind() {
+                for tc in tcs {
+                    map.register(&tc.name);
+                }
+            }
+        }
+        map
+    }
+
+    fn register(&mut self, orig: &str) {
+        if self.to_wire.contains_key(orig) {
+            return;
+        }
+        let base: String = if is_valid_anthropic_tool_name(orig) {
+            orig.to_string()
+        } else {
+            let mut s: String = orig
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .take(128)
+                .collect();
+            if s.is_empty() {
+                s.push_str("tool");
+            }
+            s
+        };
+        let mut candidate = base.clone();
+        let mut suffix = 2usize;
+        while self.from_wire.contains_key(&candidate) {
+            let tag = format!("_{suffix}");
+            let max_prefix = 128usize.saturating_sub(tag.len());
+            candidate = format!("{}{tag}", &base[..base.len().min(max_prefix)]);
+            suffix += 1;
+        }
+        self.to_wire.insert(orig.to_string(), candidate.clone());
+        self.from_wire.insert(candidate, orig.to_string());
+    }
+
+    fn to_wire(&self, orig: &str) -> String {
+        self.to_wire
+            .get(orig)
+            .cloned()
+            .unwrap_or_else(|| orig.to_string())
+    }
+
+    fn resolve_wire(&self, wire: &str) -> String {
+        self.from_wire
+            .get(wire)
+            .cloned()
+            .unwrap_or_else(|| wire.to_string())
+    }
+}
 
 pub struct AnthropicProvider {
     api_key: String,
@@ -18,7 +102,16 @@ impl AnthropicProvider {
         })
     }
 
+    #[cfg(test)]
     fn build_request_body(&self, request: &ChatRequest) -> AnthropicRequest {
+        self.build_request_body_with_names(request).0
+    }
+
+    fn build_request_body_with_names(
+        &self,
+        request: &ChatRequest,
+    ) -> (AnthropicRequest, ToolNameMap) {
+        let name_map = ToolNameMap::from_request(request);
         let model = crate::provider::resolve_model(&request.model, &self.default_model);
         // NOT a 1:1 map over messages: Anthropic requires every `tool_result`
         // answering one assistant turn to sit in the SINGLE message
@@ -44,7 +137,7 @@ impl AnthropicProvider {
                         blocks.push(serde_json::json!({
                             "type": "tool_use",
                             "id": tc.id,
-                            "name": tc.name,
+                            "name": name_map.to_wire(&tc.name),
                             "input": tc.arguments,
                         }));
                     }
@@ -109,7 +202,7 @@ impl AnthropicProvider {
             .tools
             .iter()
             .map(|t| AnthropicTool {
-                name: t.name.clone(),
+                name: name_map.to_wire(&t.name),
                 description: t.description.clone(),
                 input_schema: t.parameters.clone(),
             })
@@ -135,21 +228,24 @@ impl AnthropicProvider {
                 }
             });
 
-        AnthropicRequest {
-            model,
-            messages,
-            max_tokens,
-            temperature,
-            system,
-            tools,
-            stop_sequences: request.stop_sequences.clone(),
-            stream: false,
-            thinking,
-        }
+        (
+            AnthropicRequest {
+                model,
+                messages,
+                max_tokens,
+                temperature,
+                system,
+                tools,
+                stop_sequences: request.stop_sequences.clone(),
+                stream: false,
+                thinking,
+            },
+            name_map,
+        )
     }
 
     async fn complete_async(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
-        let body = self.build_request_body(&request);
+        let (body, name_map) = self.build_request_body_with_names(&request);
 
         let resp = crate::http::with_timeout(
             self.client.post("https://api.anthropic.com/v1/messages"),
@@ -185,7 +281,7 @@ impl AnthropicProvider {
                 ContentBlock::ToolUse { id, name, input } => {
                     tool_calls.push(ToolCall {
                         id: id.clone(),
-                        name: name.clone(),
+                        name: name_map.resolve_wire(name),
                         arguments: input.clone(),
                         thought_signature: None,
                     });
@@ -216,7 +312,7 @@ impl AnthropicProvider {
         request: ChatRequest,
         on_chunk: &mut dyn FnMut(&str) -> Result<(), LlmError>,
     ) -> Result<ChatResponse, LlmError> {
-        let mut body = self.build_request_body(&request);
+        let (mut body, name_map) = self.build_request_body_with_names(&request);
         body.stream = true;
         let model_name = body.model.clone();
 
@@ -247,7 +343,11 @@ impl AnthropicProvider {
         })
         .await?;
 
-        Ok(acc.into_response(model_name))
+        let mut resp = acc.into_response(model_name);
+        for tc in &mut resp.tool_calls {
+            tc.name = name_map.resolve_wire(&tc.name);
+        }
+        Ok(resp)
     }
 }
 
@@ -695,5 +795,34 @@ mod tests {
         let body = p.build_request_body(&r);
         assert_eq!(body.messages.len(), 3);
         assert_eq!(body.messages[1].content.as_str(), Some("and now this"));
+    }
+
+    #[test]
+    fn sanitizes_slash_tool_names_and_maps_back() {
+        let mut req = ChatRequest::new(
+            "claude-haiku-4-5".into(),
+            vec![ChatMessage::new("user", "hi")],
+        );
+        req.tools = vec![
+            crate::types::ToolSchema {
+                name: "notebook/new".into(),
+                description: "Create notebook".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+            crate::types::ToolSchema {
+                name: "notebook_new".into(),
+                description: "Underscore variant".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+        ];
+        let provider = AnthropicProvider::new("test-key".into(), None).unwrap();
+        let (body, map) = provider.build_request_body_with_names(&req);
+        assert_eq!(body.tools.len(), 2);
+        for t in &body.tools {
+            assert!(is_valid_anthropic_tool_name(&t.name));
+        }
+        assert_ne!(body.tools[0].name, body.tools[1].name);
+        assert_eq!(map.resolve_wire(&body.tools[0].name), "notebook/new");
+        assert_eq!(map.resolve_wire(&body.tools[1].name), "notebook_new");
     }
 }

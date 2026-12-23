@@ -459,7 +459,7 @@ let SELECTED_RUN = null;
 // VIEW_TOKEN_PLACEHOLDER. Required on every write route; never sent anywhere
 // but this server, and never logged.
 const VIEW_TOKEN = "__SEMA_VIEW_TOKEN__";
-function emptyModel(){ return { run:{ended:false,status:null}, phases:[], phaseBySeq:new Map(), agents:new Map(), latestBudgetLimit:null }; }
+function emptyModel(){ return { run:{ended:false,status:null}, phases:[], phaseBySeq:new Map(), phaseOfEvent:new Map(), agents:new Map(), latestBudgetLimit:null }; }
 let M = emptyModel();
 
 /* =========================================================================
@@ -483,12 +483,17 @@ function project(events){
   let curPhaseSeq = null;
   let latestBudgetLimit = null;
 
+  // `seq` restarts at 0 in every --resume segment, so phases are keyed by position in
+  // the concatenated journal. Events name their phase by journal seq (`phase_seq`),
+  // which is only unique within a segment: translate it through this map.
+  let segmentPhases = new Map();     // journal seq of phase.started -> eventIdx
+  const phaseOfEvent = new Map();    // event -> eventIdx of its phase (stream clicks)
   let eventIdx = 0;
   for(const e of events){
     eventIdx++;
     switch(e.event){
       case "run.started":
-        run.ended=false; run.status=null;
+        run.ended=false; run.status=null; segmentPhases=new Map();
         run.run_id=e.run_id; run.workflow=e.workflow; run.code_version=e.code_version;
         run.started_ts=e.ts; run.started_seq=eventIdx; run.args_json=e.args_json;
         // Pre-seed ALL declared phases (defworkflow :phases) as pending rows, so the
@@ -510,7 +515,8 @@ function project(events){
         if(p){ p.start_seq=eventIdx; p.status=null; }
         else { p={ start_seq:eventIdx, phase:e.phase, status:null, dur_ms:null,
                    agents:[], checkpoints:[] }; phases.push(p); }
-        phaseBySeq.set(eventIdx,p); curPhaseSeq=eventIdx; break;
+        phaseBySeq.set(eventIdx,p); segmentPhases.set(e.seq,eventIdx);
+        phaseOfEvent.set(e,eventIdx); curPhaseSeq=eventIdx; break;
       }
       case "phase.ended": {
         // last open phase with this label
@@ -538,8 +544,10 @@ function project(events){
         if(a) a.tools.push({ seq:e.seq, tool_name:e.tool_name, gated }); break;
       }
       case "checkpoint": {
-        const p=phaseBySeq.get(e.phase_seq);
-        const cp={ seq:e.seq, phase_seq:e.phase_seq, key:e.key,
+        const phaseIdx=segmentPhases.get(e.phase_seq);
+        const p=phaseBySeq.get(phaseIdx);
+        if(p) phaseOfEvent.set(e,phaseIdx);
+        const cp={ seq:e.seq, phase_seq:phaseIdx, key:e.key,
                    content_key:e.content_key, value_digest:e.value_digest,
                    value:e.value||"", open:false };
         if(p) p.checkpoints.push(cp); break;
@@ -557,7 +565,7 @@ function project(events){
       }
     }
   }
-  return { run, phases, phaseBySeq, agents, latestBudgetLimit };
+  return { run, phases, phaseBySeq, phaseOfEvent, agents, latestBudgetLimit };
 }
 
 /* M is (re)built in load() */
@@ -867,9 +875,8 @@ function evFields(e){
   }
 }
 function phaseSeqForEvent(e){
-  if(e.event==="phase.started") return e.seq;
+  if(e.event==="phase.started" || e.event==="checkpoint") return M.phaseOfEvent.get(e) ?? null;
   if(e.event==="phase.ended"){ const p=[...M.phases].reverse().find(p=>p.phase===e.phase); return p?p.start_seq:null; }
-  if(e.event==="checkpoint") return e.phase_seq;
   return null;
 }
 function jumpToAgent(id){

@@ -276,3 +276,24 @@ test('auth panel: an open row (no :auth declared) gets neither Connect nor Forge
   await expect(fsserver.getByTestId('auth-connect')).toHaveCount(0);
   await expect(fsserver.getByTestId('auth-forget')).toHaveCount(0);
 });
+
+// resumed: a failed run plus one --resume segment. Journal seqs restart at 0 in the
+// segment, so its checkpoints must attach to the segment's own phases.
+test('resumed run: shows the final status and attaches checkpoints per segment', async ({ page }) => {
+  await page.goto('/?run=resumed', { waitUntil: 'networkidle' });
+  await page.getByTestId('phase').first().waitFor({ timeout: 15000 });
+  await expect(page.getByTestId('status-pill')).toHaveText('success');
+
+  const checkpoints = page.getByTestId('ev-row').filter({ hasText: 'checkpoint' });
+  await expect(checkpoints).toHaveCount(3);
+  // Fetch ran once per segment with one checkpoint each; Deploy only in the segment.
+  const fetchRows = page.getByTestId('phase').and(page.locator('[data-phase-name="Fetch"]'));
+  await expect(fetchRows).toHaveCount(2);
+  for (const row of await fetchRows.all()) {
+    await expect(row.getByTestId('phase-count')).toHaveText('◇1');
+  }
+  // Clicking the segment's Deploy checkpoint selects the phase that recorded it.
+  await checkpoints.last().click();
+  await expect(page.locator('.phase.active')).toHaveAttribute('data-phase-name', 'Deploy');
+  await expect(page.locator('.phase.active').getByTestId('phase-count')).toHaveText('◇1');
+});

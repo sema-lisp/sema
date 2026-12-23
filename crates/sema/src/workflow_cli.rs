@@ -1070,6 +1070,21 @@ pub(crate) fn run_workflow_command(command: WorkflowCommands, sandbox: &sema_cor
             Err(e) => {
                 eprint!("Error running workflow {file}: ");
                 print_error(&e);
+                if let Some(run_id) = active_resume
+                    .clone()
+                    .or_else(|| fresh_run_id.clone())
+                    .or_else(sema_workflow::context::last_run_id)
+                {
+                    if PathBuf::from(&run_dir).join(&run_id).is_dir() {
+                        eprintln!(
+                            "Resume with:\n  sema workflow run {} --args {} --resume {} --run-dir {}",
+                            shell_quote(&file),
+                            shell_quote(&args),
+                            shell_quote(&run_id),
+                            shell_quote(&run_dir),
+                        );
+                    }
+                }
                 break 1;
             }
         };

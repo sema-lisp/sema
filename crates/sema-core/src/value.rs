@@ -185,8 +185,9 @@ pub struct NativeFn {
     runtime_only: bool,
     /// Argument positions whose values the native retains beyond this call.
     /// The VM snapshots closures reachable from only these arguments while the
-    /// owning frame is known, avoiding an all-native graph walk.
-    escaping_args: &'static [usize],
+    /// owning frame is known, avoiding an all-native graph walk. `None` means
+    /// the native makes no declaration.
+    escaping_args: Option<&'static [usize]>,
     /// Explicit suspension classification, when a registration overrides the
     /// ABI-derived default (see [`NativeFn::suspension_class`]).
     suspension: Option<NativeSuspensionClass>,
@@ -210,7 +211,7 @@ impl NativeFn {
             is_closure: false,
             runtime_func: None,
             runtime_only: false,
-            escaping_args: &[],
+            escaping_args: None,
             suspension: None,
         }
     }
@@ -232,7 +233,7 @@ impl NativeFn {
             is_closure: false,
             runtime_func: None,
             runtime_only: false,
-            escaping_args: &[],
+            escaping_args: None,
             suspension: None,
         }
     }
@@ -255,7 +256,7 @@ impl NativeFn {
             is_closure: false,
             runtime_func: None,
             runtime_only: false,
-            escaping_args: &[],
+            escaping_args: None,
             suspension: None,
         }
     }
@@ -283,7 +284,7 @@ impl NativeFn {
             param_names: None,
             is_closure: false,
             runtime_only: true,
-            escaping_args: &[],
+            escaping_args: None,
             suspension: None,
         }
     }
@@ -312,7 +313,7 @@ impl NativeFn {
             param_names: None,
             is_closure: false,
             runtime_only: true,
-            escaping_args: &[],
+            escaping_args: None,
             suspension: None,
         }
     }
@@ -350,7 +351,7 @@ impl NativeFn {
                 f(&payload, context, args)
             })),
             runtime_only: true,
-            escaping_args: &[],
+            escaping_args: None,
             suspension: None,
         }
     }
@@ -389,7 +390,7 @@ impl NativeFn {
                 runtime(&payload, context, args)
             })),
             runtime_only: false,
-            escaping_args: &[],
+            escaping_args: None,
             suspension: None,
         }
     }
@@ -415,7 +416,7 @@ impl NativeFn {
             param_names: None,
             is_closure: false,
             runtime_only: false,
-            escaping_args: &[],
+            escaping_args: None,
             suspension: None,
         }
     }
@@ -442,7 +443,7 @@ impl NativeFn {
             param_names: None,
             is_closure: false,
             runtime_only: false,
-            escaping_args: &[],
+            escaping_args: None,
             suspension: None,
         }
     }
@@ -450,14 +451,26 @@ impl NativeFn {
     /// Mark the argument positions whose values this native stores into a
     /// longer-lived object or runtime wait. The metadata is static and carries
     /// no traceable state, preserving invariant I2.
+    ///
+    /// The declaration also states that the native calls back into Sema only
+    /// with values from these positions. An empty slice declares a native that
+    /// retains no argument and runs no callback.
     pub fn with_escaping_args(mut self, indices: &'static [usize]) -> Self {
-        self.escaping_args = indices;
+        self.escaping_args = Some(indices);
         self
     }
 
     /// Argument positions that must be snapshotted before this native runs.
+    /// Empty when the native makes no declaration.
     pub fn escaping_args(&self) -> &'static [usize] {
-        self.escaping_args
+        self.escaping_args.unwrap_or_default()
+    }
+
+    /// True when the native declared its escaping arguments, including an empty
+    /// declaration. Without one, a legacy value-ABI call must assume that every
+    /// argument can reach a callback.
+    pub fn declares_escaping_args(&self) -> bool {
+        self.escaping_args.is_some()
     }
 
     /// Mark this native as suspending only through the user callbacks it takes

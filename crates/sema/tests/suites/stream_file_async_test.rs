@@ -2337,7 +2337,7 @@ fn cancelling_line_read_settles_before_worker_completion_and_reaps_later() {
 /// recurse into closures reachable *through* its captured values, so the inner
 /// closure's still-`Open` upvalue dereferenced a stack slot not on the task VM
 /// ("captured variable's stack slot is not on this VM"). Fixed by recursing in
-/// `close_closure_upvalues_for_foreign_run`.
+/// `close_closure_upvalues_with_owner`.
 #[test]
 fn closure_with_upvalue_passed_as_data_into_async_task_survives() {
     let interp = Interpreter::new();

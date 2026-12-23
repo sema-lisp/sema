@@ -13,8 +13,8 @@ use std::time::Duration;
 use web_time::Instant;
 
 use crate::vm::{
-    close_closure_upvalues_for_foreign_run, close_closure_upvalues_with_owner,
-    snapshot_escaping_call_with_owner, snapshot_native_escaping_args_with_owner,
+    close_closure_upvalues_with_owner, snapshot_escaping_call_with_owner,
+    snapshot_native_escaping_args_with_owner,
 };
 use crate::{
     extract_vm_closure, Closure, Function, VmExecResult, VmPendingOutcome, VmQuantumResult, VM,
@@ -4668,11 +4668,11 @@ impl Runtime {
         };
         // The native that yielded `Spawn` is running inside a VM quantum whose VM
         // is parked in `owner`; snapshot any still-open upvalue cells the thunk
-        // captures against it. Fall back to the guard-free snapshot when there is
-        // no parked VM (e.g. a runtime-native spawner in tests).
-        match owner.parked_parent_vm_mut() {
-            Some(spawning_vm) => close_closure_upvalues_with_owner(spawning_vm, &closure),
-            None => close_closure_upvalues_for_foreign_run(&closure),
+        // captures against it. Without a parked VM (e.g. a runtime-native spawner
+        // in tests) no stack holds the captured values, so there is nothing to
+        // snapshot.
+        if let Some(spawning_vm) = owner.parked_parent_vm_mut() {
+            close_closure_upvalues_with_owner(spawning_vm, &closure);
         }
         let Some(globals) = closure.globals.clone() else {
             return respond_err(

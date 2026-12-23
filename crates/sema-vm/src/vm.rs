@@ -694,10 +694,9 @@ pub fn call_closure_owned(
     // The top-level main closure never travels as a callback value; if it
     // somehow does (globals is None), let the generic borrowed path handle it.
     let globals = closure.globals.as_ref()?.clone();
-    // No authoritative owner is available in this fallback. Traverse values
-    // that were already detached by the explicit caller; an Open cell is
-    // rejected when the foreign VM tries to dereference it.
-    close_closure_upvalues_for_foreign_run(&closure);
+    // The VM that owns the callback's Open cells snapshots them before the
+    // native call. A cell that is still Open here is rejected when the new VM
+    // dereferences it.
     let mut vm = VM::new_with_rc_functions(globals, functions, native_fns);
     if let Err(e) = vm.setup_for_call_args(closure, CallArgs::Owned(args)) {
         return Some(Err(e));
@@ -841,10 +840,20 @@ pub(crate) fn snapshot_escaping_call_shared(owner_vm: &VM, callable: &Value, arg
     }
 }
 
-fn snapshot_escaping_args_with_owner(owner_vm: &VM, args: &[Value]) {
-    let mut walker = EscapingValueWalker::with_owner(owner_vm);
-    for arg in args {
-        walker.visit_value(arg);
+/// Snapshot the arguments of a native called through the legacy value ABI.
+///
+/// Such a native can run a callback on another VM before it returns, so every
+/// argument is walked unless the native declares its escaping arguments. The
+/// walk visits the whole graph below an argument, and this function runs on
+/// every call, so a walk that is not needed makes a loop that grows a
+/// collection take quadratic time.
+fn snapshot_legacy_native_args(owner_vm: &VM, native: &NativeFn, args: &[Value]) {
+    if native.declares_escaping_args() {
+        snapshot_native_escaping_args(owner_vm, native, args);
+    } else if args.iter().any(|arg| NodePtr::of_value(arg).is_some())
+        && owner_vm.has_open_upvalue_cells()
+    {
+        snapshot_escaping_call_shared(owner_vm, &Value::NIL, args);
     }
 }
 
@@ -855,6 +864,7 @@ fn snapshot_native_escaping_args(owner_vm: &VM, native: &NativeFn, args: &[Value
             .iter()
             .filter_map(|&index| args.get(index))
             .any(|value| NodePtr::of_value(value).is_some())
+        || !owner_vm.has_open_upvalue_cells()
     {
         return;
     }
@@ -882,7 +892,7 @@ pub(crate) fn snapshot_native_escaping_args_with_owner(
 struct EscapingValueWalker<'a> {
     visited_values: HashSet<NodePtr>,
     visited_closures: HashSet<*const Closure>,
-    owner_vm: Option<&'a VM>,
+    owner_vm: &'a VM,
 }
 
 /// Original paused-frame upvalue states retained while a debugger scratch VM
@@ -1494,20 +1504,12 @@ impl<'owner, 'state> DebugValueGraphWalker<'owner, 'state> {
 }
 
 impl<'a> EscapingValueWalker<'a> {
-    fn new(owner_vm: Option<&'a VM>) -> Self {
+    fn with_owner(owner_vm: &'a VM) -> Self {
         Self {
             visited_values: HashSet::new(),
             visited_closures: HashSet::new(),
             owner_vm,
         }
-    }
-
-    fn with_owner(owner_vm: &'a VM) -> Self {
-        Self::new(Some(owner_vm))
-    }
-
-    fn without_owner() -> Self {
-        Self::new(None)
     }
 
     fn visit_value(&mut self, value: &Value) {
@@ -1563,42 +1565,32 @@ impl<'a> EscapingValueWalker<'a> {
                 continue;
             };
 
-            if let Some(vm) = self.owner_vm {
-                let owns_cell = vm.frames.iter().any(|frame| {
-                    frame.base == frame_base
-                        && frame
-                            .open_upvalues
-                            .as_ref()
-                            .and_then(|open| open.get(slot))
-                            .and_then(Option::as_ref)
-                            .is_some_and(|candidate| Rc::ptr_eq(candidate, cell))
-                });
-                if frame_base + slot < vm.stack.len() && owns_cell {
-                    let value = vm.stack[frame_base + slot].clone();
-                    let nested = value.clone();
-                    // Keep the cell associated with its live defining frame so
-                    // parent and foreign writes continue to share one value.
-                    *cell.state.borrow_mut() = UpvalueState::Tracked {
-                        frame_base,
-                        slot,
-                        value,
-                    };
-                    // Marking Tracked precedes recursion; the allocation set
-                    // terminates cycles that return through this cell's value.
-                    self.visit_value(&nested);
-                }
+            let vm = self.owner_vm;
+            let owns_cell = vm.frames.iter().any(|frame| {
+                frame.base == frame_base
+                    && frame
+                        .open_upvalues
+                        .as_ref()
+                        .and_then(|open| open.get(slot))
+                        .and_then(Option::as_ref)
+                        .is_some_and(|candidate| Rc::ptr_eq(candidate, cell))
+            });
+            if frame_base + slot < vm.stack.len() && owns_cell {
+                let value = vm.stack[frame_base + slot].clone();
+                let nested = value.clone();
+                // Keep the cell associated with its live defining frame so
+                // parent and foreign writes continue to share one value.
+                *cell.state.borrow_mut() = UpvalueState::Tracked {
+                    frame_base,
+                    slot,
+                    value,
+                };
+                // Marking Tracked precedes recursion; the allocation set
+                // terminates cycles that return through this cell's value.
+                self.visit_value(&nested);
             }
         }
     }
-}
-
-/// Traverse an already-detached closure graph without an owner stack.
-///
-/// Open cells remain open because there is no authoritative stack to read.
-/// Closed and tracked values are still traversed so nested closure graphs are
-/// normalized without consulting ambient VM state.
-pub fn close_closure_upvalues_for_foreign_run(closure: &Closure) {
-    EscapingValueWalker::without_owner().visit_closure(closure);
 }
 
 /// Snapshot `closure`'s still-open upvalue cells against the explicit paused VM
@@ -2260,18 +2252,20 @@ impl VM {
         self.native_signal = None;
     }
 
-    /// True when any live frame holds an open upvalue cell. When none does, no
-    /// value can reference this VM's stack through an `Open` cell, so a
-    /// foreign-run snapshot (`snapshot_escaping_call_shared`) has nothing to
-    /// convert and can be skipped wholesale. Frames don't change while this VM
-    /// is parked inside a native dispatch, so the answer holds for the whole
-    /// dispatch.
+    /// True when any live frame holds an upvalue cell in the `Open` state. When
+    /// none does, no value can reference this VM's stack through an `Open` cell,
+    /// so a foreign-run snapshot (`snapshot_escaping_call_shared`) has nothing to
+    /// convert and can be skipped wholesale. `Tracked` cells own their value and
+    /// never return to `Open`, so they do not count. Frames don't change while
+    /// this VM is parked inside a native dispatch, so the answer holds for the
+    /// whole dispatch.
     pub(crate) fn has_open_upvalue_cells(&self) -> bool {
         self.frames.iter().any(|frame| {
-            frame
-                .open_upvalues
-                .as_ref()
-                .is_some_and(|open| open.iter().any(Option::is_some))
+            frame.open_upvalues.as_ref().is_some_and(|open| {
+                open.iter()
+                    .flatten()
+                    .any(|cell| matches!(&*cell.state.borrow(), UpvalueState::Open { .. }))
+            })
         })
     }
 
@@ -2508,7 +2502,7 @@ impl VM {
         }
         let result = {
             let _call_env = ctx.scope_legacy_call_env(&self.globals);
-            snapshot_escaping_args_with_owner(self, call_args);
+            snapshot_legacy_native_args(self, func, call_args);
             (func.func)(ctx, call_args)
         };
         self.sync_tracked_upvalues_to_stack();
@@ -4479,7 +4473,9 @@ impl VM {
             ))
             .with_hint("expected a function, lambda, or keyword"));
         }
-        snapshot_escaping_call_with_owner(self, &func_val, &call_args);
+        if self.has_open_upvalue_cells() {
+            snapshot_escaping_call_with_owner(self, &func_val, &call_args);
+        }
         let result = sema_core::call_callback(ctx, &func_val, &call_args);
         self.sync_tracked_upvalues_to_stack();
         let result = result?;
@@ -4969,9 +4965,8 @@ impl VM {
                     .as_ref()
                     .expect("MakeClosure closures always carry Some(home)");
 
-                // The explicit caller snapshots reachable Open cells before
-                // this ownerless foreign-VM fallback is entered.
-                close_closure_upvalues_for_foreign_run(closure);
+                // The VM that owns this closure's Open cells snapshots them
+                // before the native call that reaches this fallback.
                 let mut vm = VM::new_with_rc_functions(
                     globals.clone(),
                     functions.clone(),
@@ -6801,7 +6796,6 @@ pub fn program_as_callable(prog: CompiledProgram, home: Rc<Env>) -> Result<Value
                 .globals
                 .as_ref()
                 .expect("program_as_callable closures always carry Some(home)");
-            close_closure_upvalues_for_foreign_run(closure);
             let mut vm = VM::new_with_rc_functions(
                 globals.clone(),
                 functions.clone(),
@@ -7250,6 +7244,43 @@ mod tests {
             value,
             Value::bool(true),
             "legacy value-ABI calls must snapshot every reachable callback before entry"
+        );
+    }
+
+    #[test]
+    fn legacy_native_dispatch_snapshots_only_declared_escaping_arguments() {
+        let globals = make_test_env();
+        globals.set(
+            intern("tracked-arguments"),
+            Value::native_fn(
+                NativeFn::simple("tracked-arguments", |args| {
+                    let tracked = args.iter().map(|arg| {
+                        let (closure, _, _) =
+                            extract_vm_closure(arg).expect("probe argument must be a VM closure");
+                        let is_tracked = matches!(
+                            &*closure.upvalues[0].state.borrow(),
+                            UpvalueState::Tracked { .. }
+                        );
+                        Value::bool(is_tracked)
+                    });
+                    Ok(Value::list(tracked.collect()))
+                })
+                .with_escaping_args(&[1]),
+            ),
+        );
+        let ctx = EvalContext::new();
+
+        let value = eval_str(
+            "(let ((a 1) (b 2)) (tracked-arguments (fn () a) (fn () b)))",
+            &globals,
+            &ctx,
+        )
+        .expect("probe executes");
+
+        assert_eq!(
+            value,
+            Value::list(vec![Value::bool(false), Value::bool(true)]),
+            "a native that declares escaping_args must not pay for a walk of its other arguments"
         );
     }
 

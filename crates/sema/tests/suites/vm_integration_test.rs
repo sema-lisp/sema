@@ -1800,3 +1800,151 @@ fn vm_eval_is_vm_native_runs_async() {
     // is compiled and executed on the bytecode VM.
     assert_eq!(eval_vm("(eval '(await (async (+ 40 2))))"), Value::int(42));
 }
+
+// === Host calls: cost of native dispatch outside a runtime quantum ===
+//
+// `sema_eval::call_value` is the path a host takes into Sema outside a runtime
+// quantum (the wasm `invokeGlobal` / `invokeCallback` exports use it). A native
+// called there must not walk its collection arguments: a walk per call makes a
+// loop that grows a collection take quadratic time.
+//
+// The probe is a mutable array nested in the collection, with an outstanding
+// `borrow_mut`. The escaping-value walk asserts that it can borrow every
+// container it reaches, so the call panics if the walk reaches the probe.
+
+/// Define `(probe collection)` from `body`, call it through `call_value` with
+/// the collection `wrap` builds around a mutably borrowed array.
+fn call_with_borrowed_probe(body: &str, wrap: impl FnOnce(Value) -> Value) -> Value {
+    let interp = Interpreter::new();
+    interp
+        .eval_str(&format!("(define (probe collection) {body})"))
+        .expect("define probe");
+    let probe = interp
+        .global_env
+        .get(sema_core::intern("probe"))
+        .expect("probe is bound");
+
+    let inner = Value::mutable_array(vec![]);
+    let collection = wrap(inner.clone());
+    let _borrow = inner
+        .as_mutable_array()
+        .expect("mutable array")
+        .items
+        .borrow_mut();
+    sema_eval::call_value(&interp.ctx, &probe, &[collection]).expect("host call succeeds")
+}
+
+#[test]
+fn host_call_push_does_not_walk_the_array() {
+    let length = call_with_borrowed_probe(
+        "(mutable-array/length (mutable-array/push! collection 1))",
+        |inner| Value::mutable_array(vec![inner]),
+    );
+    assert_eq!(length, Value::int(2));
+}
+
+#[test]
+fn host_call_push_does_not_walk_the_array_when_a_local_is_captured() {
+    let length = call_with_borrowed_probe(
+        "(let ((item 1))
+           (let ((next (fn () item)))
+             (mutable-array/length (mutable-array/push! collection (next)))))",
+        |inner| Value::mutable_array(vec![inner]),
+    );
+    assert_eq!(length, Value::int(2));
+}
+
+#[test]
+fn host_call_assoc_does_not_walk_the_map() {
+    let count = call_with_borrowed_probe("(count (assoc collection :added 1))", |inner| {
+        Value::map(std::collections::BTreeMap::from([(
+            Value::keyword("inner"),
+            inner,
+        )]))
+    });
+    assert_eq!(count, Value::int(2));
+}
+
+#[test]
+fn host_call_assoc_does_not_walk_the_map_when_a_local_is_captured() {
+    let count = call_with_borrowed_probe(
+        "(let ((item 1))
+           (let ((next (fn () item)))
+             (count (assoc collection :added (next)))))",
+        |inner| {
+            Value::map(std::collections::BTreeMap::from([(
+                Value::keyword("inner"),
+                inner,
+            )]))
+        },
+    );
+    assert_eq!(count, Value::int(2));
+}
+
+#[test]
+fn host_call_callback_does_not_walk_its_captured_values() {
+    let interp = Interpreter::new();
+    interp
+        .eval_str(
+            "(define (collector array) (fn (item) (mutable-array/push! array item)))
+             (define (probe collect) (for-each collect (list 1 2 3)))",
+        )
+        .expect("define probe");
+    let global = |name| {
+        interp
+            .global_env
+            .get(sema_core::intern(name))
+            .expect("global is bound")
+    };
+    let inner = Value::mutable_array(vec![]);
+    let array = Value::mutable_array(vec![inner.clone()]);
+    let collect = sema_eval::call_value(
+        &interp.ctx,
+        &global("collector"),
+        std::slice::from_ref(&array),
+    )
+    .expect("make the callback");
+    let _borrow = inner
+        .as_mutable_array()
+        .expect("mutable array")
+        .items
+        .borrow_mut();
+
+    sema_eval::call_value(&interp.ctx, &global("probe"), &[collect]).expect("host call succeeds");
+
+    let length = array
+        .as_mutable_array()
+        .expect("mutable array")
+        .items
+        .borrow()
+        .len();
+    assert_eq!(length, 4);
+}
+
+/// A native that takes a callback runs it on another VM, so the callback's
+/// captured local must be readable there and its writes visible to the caller.
+#[test]
+fn host_call_keeps_captured_locals_shared_with_callbacks() {
+    let interp = Interpreter::new();
+    interp
+        .eval_str(
+            "(define (probe)
+               (let ((total 0) (handlers (mutable-array/new)))
+                 (let ((add (fn (n) (set! total (+ total n)) total)))
+                   (mutable-array/push! handlers add)
+                   (for-each add (list 1 2 3))
+                   (for-each (fn (f) (f 10)) (mutable-array/->vector handlers))
+                   (__retry-blocking (fn () (add 100)))
+                   (list total (map (fn (h) (h 1)) (list add))))))",
+        )
+        .expect("define probe");
+    let probe = interp
+        .global_env
+        .get(sema_core::intern("probe"))
+        .expect("probe is bound");
+    let result = sema_eval::call_value(&interp.ctx, &probe, &[]).expect("host call succeeds");
+    assert_eq!(
+        result,
+        Value::list(vec![Value::int(116), Value::list(vec![Value::int(117)])])
+    );
+}

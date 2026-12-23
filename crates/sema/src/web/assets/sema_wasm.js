@@ -508,7 +508,9 @@ export class SemaInterpreter {
     /**
      * Install (or clear, passing `null`/`undefined`) the JS callback that
      * receives `evalPromise` roots' output as `(rootId, stream, text)`,
-     * where `stream` is `"stdout"` or `"stderr"`. Independent of
+     * where `stream` is `"stdout"` or `"stderr"`. `text` is a raw write, not a
+     * line: `println` sends its text and then `"\n"`, and `display` sends no
+     * newline. Independent of
      * `setOutputSink` (the synchronous line-batched sink) — the two never
      * observe each other's output.
      * @param {any} sink
@@ -985,7 +987,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_cast_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 68, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 70, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_4b56f5c7bfe94e03___convert__closures_____invoke___wasm_bindgen_4b56f5c7bfe94e03___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_4b56f5c7bfe94e03___JsError___true_);
             return ret;
         },

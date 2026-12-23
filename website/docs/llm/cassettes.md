@@ -61,6 +61,7 @@ Cassettes cover the everyday LLM calls. Each is matched and replayed independent
 | `agent/run` and tool loops | ✅ | **each turn is saved separately**, so a full multi-turn run (model → tool call → result → final answer) replays exactly — your tool handlers still run on replay |
 | `llm/stream` (streaming) | ✅ | the text chunks are saved and replayed in order — see [Streaming](#streaming-in-detail) |
 | `llm/embed` (embeddings) | ✅ | the vectors are saved and replayed byte-for-byte |
+| `llm/batch`, `llm/pmap` | ❌ | not recorded. In `:replay` mode they raise an error instead of calling a live provider; use `async/map` with `llm/complete` |
 
 A note on **agents**: because each model turn is recorded on its own, your tools execute
 normally during replay — the cassette only stands in for the *model's* responses, not for

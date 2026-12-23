@@ -288,3 +288,69 @@ fn tape_never_stores_the_prompt_text() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+/// `llm/batch` and `llm/pmap` are not recorded, so strict replay must refuse them
+/// before any provider call.
+#[test]
+fn strict_replay_rejects_batch_and_pmap_without_calling_the_provider() {
+    let path = tape_path("batch-reject");
+    std::fs::write(&path, "").unwrap();
+    for call in [
+        r#"(llm/batch (list "a" "b"))"#,
+        r#"(llm/pmap (fn (x) x) (list "a" "b"))"#,
+    ] {
+        let fake = FakeProvider::builder("fake")
+            .model("m")
+            .reply("live")
+            .reply("live")
+            .build();
+        let recorder = fake.recorder();
+        let src = format!(
+            r#"(llm/with-cassette "{}" {{:mode :replay}} (fn () {call}))"#,
+            sema_path(&path)
+        );
+        let error = run(&src, fake).expect_err("strict replay must reject the call");
+        assert!(
+            error.to_string().contains("strict cassette replay"),
+            "{call}: {error}"
+        );
+        assert_eq!(recorder.call_count(), 0, "{call} reached the provider");
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// With the response cache on, a call without `:model` looks up the default
+/// provider's model for its cache key. Replay needs no provider, so that lookup
+/// must not fail the call.
+#[test]
+fn replay_with_cache_enabled_needs_no_configured_provider() {
+    let path = tape_path("keyless-cache");
+    let _ = std::fs::remove_file(&path);
+    let fake = FakeProvider::builder("fake")
+        .model("m")
+        .reply("recorded")
+        .build();
+    run(
+        &format!(
+            r#"(llm/with-cassette "{}" {{:mode :record}} (fn () (llm/complete "keyless")))"#,
+            sema_path(&path)
+        ),
+        fake,
+    )
+    .expect("record run should succeed");
+
+    for mode in ["replay", "auto"] {
+        let interp = Interpreter::new();
+        reset_runtime_state();
+        let replayed = interp
+            .eval_str_compiled(&format!(
+                r#"(begin
+                     (llm/cassette-load "{}" {{:mode :{mode}}})
+                     (llm/with-cache {{:ttl 3600}} (fn () (llm/complete "keyless"))))"#,
+                sema_path(&path)
+            ))
+            .unwrap_or_else(|e| panic!(":{mode} without a provider: {e}"));
+        assert_eq!(replayed.as_str(), Some("recorded"), ":{mode}");
+    }
+    let _ = std::fs::remove_file(&path);
+}

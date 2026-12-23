@@ -438,3 +438,60 @@ fn each_resume_claims_a_fresh_distinct_segment() {
         let _ = std::fs::remove_dir_all(&base);
     });
 }
+
+/// A failed run prints the exact command that resumes it, and running that command
+/// continues the same run in a new journal segment.
+#[test]
+#[cfg(unix)]
+fn cli_failure_prints_a_resume_command_that_works() {
+    let root = std::env::temp_dir().join(format!("sema-resume-cli-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let marker = root.join("fixed");
+    let workflow = root.join("flaky.sema");
+    std::fs::write(
+        &workflow,
+        format!(
+            r#"(defworkflow flaky "Fails until the marker exists" {{:phases ["One"]}}
+                 (phase "One")
+                 (checkpoint :a 1)
+                 (if (file/exists? "{}") nil (error "not fixed"))
+                 {{:status :success}})"#,
+            marker.display()
+        ),
+    )
+    .unwrap();
+    let bin = env!("CARGO_BIN_EXE_sema");
+    let first = std::process::Command::new(bin)
+        .args(["workflow", "run"])
+        .arg(&workflow)
+        .arg("--run-dir")
+        .arg(root.join("runs"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert_eq!(first.status.code(), Some(1), "{stderr}");
+    let command = stderr
+        .lines()
+        .skip_while(|line| *line != "Resume with:")
+        .nth(1)
+        .unwrap_or_else(|| panic!("no resume command in: {stderr}"))
+        .trim()
+        .strip_prefix("sema ")
+        .expect("command starts with sema");
+
+    std::fs::write(&marker, "").unwrap();
+    let resumed = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(format!("'{bin}' {command}"))
+        .output()
+        .unwrap();
+    assert!(resumed.status.success(), "{resumed:?}");
+    let runs: Vec<_> = std::fs::read_dir(root.join("runs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(runs.len(), 1, "the resume reuses the run directory");
+    assert!(runs[0].join("events.resume-1.jsonl").is_file());
+    let _ = std::fs::remove_dir_all(&root);
+}

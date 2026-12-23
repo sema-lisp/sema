@@ -521,6 +521,43 @@ pub(crate) fn shell_quote(value: &str) -> String {
     }
 }
 
+/// Print the command that resumes a failed run, if the run got as far as creating
+/// its directory. `run_id` is the explicit id when one was chosen; otherwise the
+/// id the evaluated workflow generated is used.
+fn print_resume_command(
+    run_id: Option<&str>,
+    file: &str,
+    args: &str,
+    run_dir: &str,
+    public_key_file: Option<&str>,
+    signing_key_file: Option<&str>,
+) {
+    let Some(run_id) = run_id
+        .map(str::to_string)
+        .or_else(sema_workflow::context::last_run_id)
+    else {
+        return;
+    };
+    if !Path::new(run_dir).join(&run_id).is_dir() {
+        return;
+    }
+    // A run with approvals must resume under the same approval authority.
+    let approval_flags = if let Some(key) = signing_key_file {
+        format!(" --view --approval-signing-key-file {}", shell_quote(key))
+    } else if let Some(key) = public_key_file {
+        format!(" --approval-public-key-file {}", shell_quote(key))
+    } else {
+        String::new()
+    };
+    eprintln!(
+        "Resume with:\n  sema workflow run {} --args {} --resume {} --run-dir {}{approval_flags}",
+        shell_quote(file),
+        shell_quote(args),
+        shell_quote(&run_id),
+        shell_quote(run_dir),
+    );
+}
+
 pub(crate) fn format_needs_approval_guidance(
     envelope: &Value,
     run_dir: &str,
@@ -1070,21 +1107,14 @@ pub(crate) fn run_workflow_command(command: WorkflowCommands, sandbox: &sema_cor
             Err(e) => {
                 eprint!("Error running workflow {file}: ");
                 print_error(&e);
-                if let Some(run_id) = active_resume
-                    .clone()
-                    .or_else(|| fresh_run_id.clone())
-                    .or_else(sema_workflow::context::last_run_id)
-                {
-                    if PathBuf::from(&run_dir).join(&run_id).is_dir() {
-                        eprintln!(
-                            "Resume with:\n  sema workflow run {} --args {} --resume {} --run-dir {}",
-                            shell_quote(&file),
-                            shell_quote(&args),
-                            shell_quote(&run_id),
-                            shell_quote(&run_dir),
-                        );
-                    }
-                }
+                print_resume_command(
+                    active_resume.as_deref().or(fresh_run_id.as_deref()),
+                    &file,
+                    &args,
+                    &run_dir,
+                    resumable_public_key_file,
+                    resumable_signing_key_file,
+                );
                 break 1;
             }
         };
@@ -1098,6 +1128,14 @@ pub(crate) fn run_workflow_command(command: WorkflowCommands, sandbox: &sema_cor
         match status.as_deref() {
             Some("failed") => {
                 print_cli_error(format!("workflow failed: {}", pretty_print(&envelope, 80)));
+                print_resume_command(
+                    active_resume.as_deref().or(fresh_run_id.as_deref()),
+                    &file,
+                    &args,
+                    &run_dir,
+                    resumable_public_key_file,
+                    resumable_signing_key_file,
+                );
                 break 1;
             }
             Some("rejected") => {

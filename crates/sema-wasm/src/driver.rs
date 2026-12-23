@@ -36,7 +36,7 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 use web_time::Instant;
 
-use crate::output::{PromiseOutput, PromiseOutputEvent};
+use crate::output::{events_by_line, PromiseOutput, PromiseOutputEvent};
 
 const DEBUG_INSTRUCTION_BUDGET: u32 = 500_000;
 const LEGACY_DEBUG_CONFLICT: &str =
@@ -1283,7 +1283,7 @@ fn attach_breakpoint_info(result: &mut JsValue, valid_lines: &[u32], breakpoints
 fn attach_debug_output(object: &js_sys::Object, output: Vec<PromiseOutputEvent>) {
     let texts = js_sys::Array::new();
     let events = js_sys::Array::new();
-    for event in output {
+    for event in events_by_line(output) {
         texts.push(&JsValue::from_str(&event.text));
         let item = js_sys::Object::new();
         set_property(&item, "stream", JsValue::from_str(event.stream));

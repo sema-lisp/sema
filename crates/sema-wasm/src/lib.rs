@@ -538,16 +538,25 @@ fn append_error_output(s: &str) {
     sema_core::write_stderr(s);
 }
 
-/// Flush the current line buffer as a completed line.
+/// End the current line.
 ///
-/// A no-op while a promise-driven turn is active — `LINE_BUF` is never
-/// populated for such a root either (see `append_output`), and `OUTPUT`/
-/// `OUTPUT_SINK` are exclusively the synchronous output channel; a
-/// promise-driven root's output goes out through `output.rs`'s own sink.
-/// Without this, every `println` from a long-running/looping promise-driven
-/// program would still push an (empty) line into `OUTPUT` forever.
+/// During a promise-driven turn the newline goes to the root's own sink, so
+/// consumers can tell `println` from `display`. `LINE_BUF` and `OUTPUT` belong
+/// to the synchronous channel and are not touched: nothing drains them for such
+/// a root, so a long-running program would grow them without bound.
 fn flush_line() {
+    end_line(sema_core::write_stdout);
+}
+
+/// Error-channel counterpart to [`flush_line`]: the newline follows the text it
+/// ends onto stderr.
+fn flush_error_line() {
+    end_line(sema_core::write_stderr);
+}
+
+fn end_line(write: fn(&str)) {
     if driver::promise_driven_root_active() {
+        write("\n");
         return;
     }
     let line = LINE_BUF.with(|b| {
@@ -710,7 +719,7 @@ fn register_wasm_io(env: &Env) {
         "print-error",
         Box::new(|args: &[Value]| {
             append_error_output(&format!("[error] {}", join_args(args, false)));
-            flush_line();
+            flush_error_line();
             Ok(Value::nil())
         }),
     );
@@ -719,7 +728,7 @@ fn register_wasm_io(env: &Env) {
         "println-error",
         Box::new(|args: &[Value]| {
             append_error_output(&format!("[error] {}", join_args(args, false)));
-            flush_line();
+            flush_error_line();
             Ok(Value::nil())
         }),
     );
@@ -1774,7 +1783,9 @@ impl WasmInterpreter {
 
     /// Install (or clear, passing `null`/`undefined`) the JS callback that
     /// receives `evalPromise` roots' output as `(rootId, stream, text)`,
-    /// where `stream` is `"stdout"` or `"stderr"`. Independent of
+    /// where `stream` is `"stdout"` or `"stderr"`. `text` is a raw write, not a
+    /// line: `println` sends its text and then `"\n"`, and `display` sends no
+    /// newline. Independent of
     /// `setOutputSink` (the synchronous line-batched sink) — the two never
     /// observe each other's output.
     #[wasm_bindgen(js_name = setPromiseOutputSink)]

@@ -31,11 +31,47 @@ pub(crate) struct PromiseOutputEvent {
     pub(crate) text: String,
 }
 
+/// Join raw writes into one event per line, dropping the newline characters.
+///
+/// `println` writes its text and its newline separately, and `display` writes
+/// fragments of a line. Debugger results list completed lines, so both are
+/// joined here. Text on another stream starts a new line, and a final partial
+/// line is kept.
+pub(crate) fn events_by_line(events: Vec<PromiseOutputEvent>) -> Vec<PromiseOutputEvent> {
+    let mut lines = Vec::new();
+    let mut open: Option<PromiseOutputEvent> = None;
+    for PromiseOutputEvent { stream, text } in events {
+        for (i, part) in text.split('\n').enumerate() {
+            if i > 0 {
+                lines.push(open.take().unwrap_or(PromiseOutputEvent {
+                    stream,
+                    text: String::new(),
+                }));
+            }
+            if part.is_empty() {
+                continue;
+            }
+            if open.as_ref().is_some_and(|line| line.stream != stream) {
+                lines.extend(open.take());
+            }
+            open.get_or_insert_with(|| PromiseOutputEvent {
+                stream,
+                text: String::new(),
+            })
+            .text
+            .push_str(part);
+        }
+    }
+    lines.extend(open);
+    lines
+}
+
 /// Output collected by one compatibility wrapper while its Promise root is
 /// pending. Captures are subscribers, rather than replacements for the public
 /// Promise output sink, because several compatibility calls may overlap.
 pub(crate) struct PromiseOutputCapture {
     root: Cell<Option<u64>>,
+    partial: RefCell<String>,
     lines: RefCell<Vec<String>>,
 }
 
@@ -43,6 +79,7 @@ impl PromiseOutputCapture {
     fn new() -> Self {
         Self {
             root: Cell::new(None),
+            partial: RefCell::new(String::new()),
             lines: RefCell::new(Vec::new()),
         }
     }
@@ -52,12 +89,26 @@ impl PromiseOutputCapture {
     }
 
     pub(crate) fn take_lines(&self) -> Vec<String> {
+        let tail = std::mem::take(&mut *self.partial.borrow_mut());
+        if !tail.is_empty() {
+            self.lines.borrow_mut().push(tail);
+        }
         std::mem::take(&mut *self.lines.borrow_mut())
     }
 
     fn retain(&self, root: u64, text: String) {
-        if self.root.get() == Some(root) {
-            self.lines.borrow_mut().push(text);
+        if self.root.get() != Some(root) {
+            return;
+        }
+        let mut partial = self.partial.borrow_mut();
+        let mut lines = self.lines.borrow_mut();
+        let mut parts = text.split('\n');
+        if let Some(first) = parts.next() {
+            partial.push_str(first);
+            for next in parts {
+                lines.push(std::mem::take(&mut *partial));
+                partial.push_str(next);
+            }
         }
     }
 }
@@ -168,5 +219,50 @@ mod tests {
 
         assert_eq!(a.take_lines(), ["a"]);
         assert_eq!(b.take_lines(), ["b"]);
+    }
+
+    #[test]
+    fn debugger_events_are_joined_by_line_and_stream() {
+        let raw = [
+            ("stdout", "a"),
+            ("stdout", "b"),
+            ("stdout", "\n"),
+            ("stdout", "\n"),
+            ("stderr", "err"),
+            ("stderr", "\n"),
+            ("stdout", "tail"),
+            ("stderr", "other"),
+        ];
+        let events = raw
+            .map(|(stream, text)| PromiseOutputEvent {
+                stream,
+                text: text.to_string(),
+            })
+            .into();
+        let lines: Vec<_> = events_by_line(events)
+            .into_iter()
+            .map(|line| (line.stream, line.text))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("stdout", "ab".to_string()),
+                ("stdout", String::new()),
+                ("stderr", "err".to_string()),
+                ("stdout", "tail".to_string()),
+                ("stderr", "other".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn captures_buffer_partial_writes_until_newline() {
+        let cap = PromiseOutputCapture::new();
+        cap.set_root(1);
+        cap.retain(1, "a".to_string());
+        cap.retain(1, "b".to_string());
+        cap.retain(1, "\n".to_string());
+        cap.retain(1, "c\nd".to_string());
+        assert_eq!(cap.take_lines(), ["ab", "c", "d"]);
     }
 }

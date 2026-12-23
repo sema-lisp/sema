@@ -6,6 +6,8 @@
 #[macro_use] // make common's macros (eval_tests! et al) visible in the member modules below
 mod common;
 
+#[path = "suites/captured_local_test.rs"]
+mod captured_local_test;
 #[path = "suites/compile_result_root_test.rs"]
 mod compile_result_root_test;
 #[path = "suites/gc_stress_test.rs"]

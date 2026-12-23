@@ -83,6 +83,10 @@ pub enum UpvalueState {
     /// transitions its still-`Open` cells here instead of fully `Closed`ing them,
     /// so the defining frame's later `StoreLocal`/`StoreUpvalue` writes continue
     /// to flow into `value` (see the STORE_LOCAL / STORE_UPVALUE dispatch arms).
+    /// The defining frame still reads its stack slot, so the slot must equal
+    /// `value` whenever that frame runs: a write on the defining VM updates both
+    /// (`store_tracked_upvalue`), and a write on another VM is copied back before
+    /// the defining VM continues (`sync_tracked_upvalues_to_stack`).
     /// This preserves capture-by-cell semantics across the spawn boundary. The
     /// frame promotes it to a real `Closed` (with the final `value`) when it
     /// exits (`close_open_upvalues`). `frame_base`/`slot` are retained for
@@ -1637,8 +1641,8 @@ fn check_literal_map_keys(items: &[Value]) -> Result<(), SemaError> {
 /// `Open` cells are closed with the current stack value. A `Tracked` cell
 /// (detached-but-live: its defining frame — this one — is exiting) is finalized
 /// with its OWN `value`, which already reflects the latest parent `StoreLocal`
-/// and task `StoreUpvalue` writes (its stack slot only saw the parent writes),
-/// so the tracked value is the authoritative final value.
+/// and closure `StoreUpvalue` writes, so the tracked value is the authoritative
+/// final value.
 fn close_open_upvalues(open: &mut [Option<Rc<UpvalueCell>>], stack: &[Value], base: usize) {
     for (slot, maybe_cell) in open.iter_mut().enumerate() {
         if let Some(cell) = maybe_cell {
@@ -2465,6 +2469,7 @@ impl VM {
                 // mutations it owes back (instruction debit, tracked-upvalue
                 // sync) are read out of its cells once the borrow ends.
                 let host = crate::hof_sync::VmHofHost::new(self, ctx, handle.clone());
+                let foreign_writes = ctx.foreign_upvalue_writes();
                 let outcome = {
                     let mut native_ctx = NativeCallContext {
                         hof_host: Some(&host),
@@ -2478,8 +2483,12 @@ impl VM {
                 let nested_instructions = host.consumed();
                 let ran_sync = host.ran_sync();
                 drop(host);
-                if ran_sync {
+                // A host native can also run a closure on another VM through
+                // `call_value_restricted`, which reports no sync session.
+                if ran_sync || ctx.foreign_upvalue_writes() != foreign_writes {
                     self.sync_tracked_upvalues_to_stack();
+                }
+                if ran_sync {
                     self.pending_nested_instructions = self
                         .pending_nested_instructions
                         .saturating_add(nested_instructions);
@@ -3271,10 +3280,15 @@ impl VM {
                                     *v = val;
                                     None
                                 }
-                                // Detached-but-live: write the owned value in
-                                // place — no stack slot to touch on this VM.
-                                UpvalueState::Tracked { value, .. } => {
-                                    *value = val;
+                                // Detached-but-live: the cell owns the value,
+                                // and the defining frame reads its stack slot.
+                                // `store_tracked_upvalue` writes both.
+                                UpvalueState::Tracked {
+                                    frame_base, slot, ..
+                                } => {
+                                    let (frame_base, slot) = (*frame_base, *slot);
+                                    drop(state);
+                                    self.store_tracked_upvalue(ctx, fi, idx, frame_base, slot, val);
                                     None
                                 }
                                 UpvalueState::Open { frame_base, slot } => {
@@ -4767,6 +4781,54 @@ impl VM {
                 }
             }
         }
+    }
+
+    /// Write a captured local through its `Tracked` cell.
+    ///
+    /// The cell owns the value, but the defining frame reads the local from its
+    /// stack slot (`LOAD_LOCAL`). When that frame is live on this VM, write the
+    /// slot too. When it is live on another VM, that VM is waiting for this one
+    /// and copies the cell back before it continues
+    /// (`sync_tracked_upvalues_to_stack`); the note on `ctx` tells a native
+    /// dispatch in progress there that it has a value to copy.
+    #[inline(never)]
+    fn store_tracked_upvalue(
+        &mut self,
+        ctx: &EvalContext,
+        fi: usize,
+        idx: usize,
+        frame_base: usize,
+        slot: usize,
+        val: Value,
+    ) {
+        let cell = &self.frames[fi].closure.upvalues[idx];
+        let defining_frame_is_here = self.frame_owns_cell(cell, frame_base, slot);
+        if let UpvalueState::Tracked { value, .. } = &mut *cell.state.borrow_mut() {
+            *value = val.clone();
+        }
+        if defining_frame_is_here {
+            self.stack[frame_base + slot] = val;
+        } else {
+            ctx.note_foreign_upvalue_write();
+        }
+    }
+
+    /// True when a live frame of this VM defines the local that `cell` captured.
+    ///
+    /// `frame_base` and `slot` are stack coordinates of the VM that created the
+    /// cell, so a frame of another VM can have the same ones. The cell's
+    /// identity decides. Frame bases never decrease from caller to callee, which
+    /// permits a binary search; frames with an equal base have no locals, except
+    /// the last one.
+    fn frame_owns_cell(&self, cell: &Rc<UpvalueCell>, frame_base: usize, slot: usize) -> bool {
+        let end = self
+            .frames
+            .partition_point(|frame| frame.base <= frame_base);
+        self.frames[..end]
+            .last()
+            .filter(|frame| frame.base == frame_base)
+            .and_then(|frame| frame.open_upvalues.as_ref()?.get(slot)?.as_ref())
+            .is_some_and(|candidate| Rc::ptr_eq(candidate, cell))
     }
 
     // --- MakeClosure ---

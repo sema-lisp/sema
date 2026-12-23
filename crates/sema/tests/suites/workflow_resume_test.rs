@@ -481,7 +481,8 @@ fn cli_failure_prints_a_resume_command_that_works() {
         .expect("command starts with sema");
 
     std::fs::write(&marker, "").unwrap();
-    let resumed = std::process::Command::new("sh")
+    // The printed command uses $'…' quoting, which bash and zsh support but dash does not.
+    let resumed = std::process::Command::new("bash")
         .arg("-c")
         .arg(format!("'{bin}' {command}"))
         .output()

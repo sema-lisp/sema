@@ -8,6 +8,7 @@ save:
 sema web counter.sema            # imperative dom/* API + localStorage
 sema web counter-reactive.sema   # state / update! / hiccup / mount!
 sema web wordle.sema             # responsive Lisp-themed word game
+sema web regrow.sema             # generative SVG flow field driven by an editable form
 sema web llm-chat.sema           # streaming chat through the built-in LLM proxy
 sema web hello.sema
 ```

@@ -1,0 +1,479 @@
+;; Regrow: a flow field whose source code is the control surface.
+;;
+;;   sema web examples/web/regrow.sema --no-llm
+;;
+;; The genome is a Lisp form. `turn`, `ink` and `weight` each hold an expression
+;; over x, y, r (distance from centre) and t (time). The expressions are compiled
+;; with `eval` and steer every stroke. Clicking a sub-expression replaces it with
+;; a newly grown one.
+
+(define PI 3.141592653589793)
+
+;; ── Functions a genome may call ────────────────────────────────────
+
+(define (ripple a b)
+  (sin (* 7.0 (sqrt (+ (* a a) (* b b))))))
+
+(define (swirl a b)
+  (/ (math/atan2 (* 1.0 b) (+ a 0.0001)) PI))
+
+(define (fold a)
+  (* (/ 2.0 PI) (math/asin (sin (* PI a)))))
+
+(define (noise a b)
+  (* (sin (+ (* 3.1 a) (* 2.0 (sin (* 2.3 b)))))
+    (cos (- (* 2.7 b) (* 1.7 (sin (* 1.9 a)))))))
+
+(define UNARY    '(sin cos fold))
+(define BINARY   '(+ - * * noise noise ripple swirl))
+(define LEAVES   '(x y r x y t))
+(define NUMBERS  '(0.5 1.5 2 3 4 -1 -2))
+
+;; ── Papers: ground, panel, panel text, four inks ───────────────────
+
+(define PAPERS
+  (list
+    {:name    "pink"
+     :ground  "#f4a6bb"
+     :panel   "#6f1130"
+     :text    "#ffd9e2"
+     :inks    (list "#6f1130" "#233fc4" "#fff3ea" "#e5432a")}
+    {:name    "ultramarine"
+     :ground  "#2433b0"
+     :panel   "#ffc9b0"
+     :text    "#1b2680"
+     :inks    (list "#ffc9b0" "#ff6a48" "#8de6d0" "#f3f0ff")}
+    {:name    "mustard"
+     :ground  "#e9b02d"
+     :panel   "#1c4a38"
+     :text    "#f8dd92"
+     :inks    (list "#1c4a38" "#c5331b" "#fff5d6" "#2a3f98")}
+    {:name    "bottle"
+     :ground  "#0e5745"
+     :panel   "#f8c8d5"
+     :text    "#0b4234"
+     :inks    (list "#f8c8d5" "#f3e65a" "#dff3e6" "#ff8656")}
+    {:name    "sky"
+     :ground  "#98cbec"
+     :panel   "#17387a"
+     :text    "#d9eefc"
+     :inks    (list "#17387a" "#ee4b33" "#ffffff" "#f9d44f")}))
+
+(define PAPER-NAMES (map (fn (p) (string->symbol (:name p))) PAPERS))
+
+;; ── Growing expressions ────────────────────────────────────────────
+
+(define (chance p) (< (math/random) p))
+
+(define (grow-leaf)
+  (if (chance 0.7) (list/pick LEAVES) (list/pick NUMBERS)))
+
+(define (grow-expr depth)
+  (cond
+    ((or (<= depth 0) (chance 0.1)) (grow-leaf))
+    ((chance 0.35) (list (list/pick UNARY) (grow-expr (- depth 1))))
+    (else
+      (list (list/pick BINARY)
+        (grow-expr (- depth 1))
+        (grow-expr (- depth 1))))))
+
+(define (expr->fn expr)
+  (eval (list 'fn '(x y r t) expr)))
+
+(define PROBES
+  (flat-map
+    (fn (x)
+      (map (fn (y) (list x y (sqrt (+ (* x x) (* y y)))))
+        (list -0.8 -0.3 0.25 0.7)))
+    (list -0.75 -0.2 0.3 0.8)))
+
+;; Reject expressions that are flat, or so steep they read as static.
+(define (lively? expr)
+  (let* ((f       (expr->fn expr))
+         (values  (map (fn (p) (f (nth p 0) (nth p 1) (nth p 2) 0.3)) PROBES))
+         (spread  (- (apply max values) (apply min values))))
+    (and (> spread 0.5) (< spread 7.0))))
+
+(define (grow-lively depth tries)
+  (let ((expr (grow-expr depth)))
+    (if (or (= tries 0) (lively? expr))
+      expr
+      (grow-lively depth (- tries 1)))))
+
+(define (grow-genome)
+  (list 'grow
+    (list 'paper (list/pick PAPER-NAMES))
+    (list 'turn (grow-lively 3 40))
+    (list 'ink (grow-lively 2 40))
+    (list 'weight (grow-lively 1 40))))
+
+(define FIRST-GENOME
+  '(grow (paper pink)
+    (turn (+ (noise x (* 1.5 y)) (sin (- (* 3 r) t))))
+    (ink (noise (* 2 y) (+ x t)))
+    (weight (ripple x y))))
+
+(define (replace-at form path value)
+  (if (null? path)
+    value
+    (map-indexed
+      (fn (i child)
+        (if (= i (first path)) (replace-at child (rest path) value) child))
+      form)))
+
+(define (next-paper name)
+  (let ((i (list/index-of PAPER-NAMES name)))
+    (nth PAPER-NAMES (modulo (+ (or i 0) 1) (length PAPER-NAMES)))))
+
+(define (regrow form path tries)
+  (let* ((room (max 0 (- 5 (length path))))
+         (next
+           (replace-at form
+             path
+             (grow-expr (if (= room 0) (if (chance 0.5) 1 0) room))))
+         (expr (nth (nth next (first path)) 1)))
+    (if (or (= tries 0) (and (not (equal? next form)) (lively? expr)))
+      next
+      (regrow form path (- tries 1)))))
+
+;; Every regrowable position below (turn …), (ink …) and (weight …).
+(define (all-paths form path)
+  (cons path
+    (if (list? form)
+      (flat-map (fn (i) (all-paths (nth form i) (append path (list i))))
+        (range 1 (length form)))
+      (list))))
+
+(define (gene-paths genome)
+  (flat-map (fn (i) (all-paths (nth (nth genome i) 1) (list i 1))) (list 2 3 4)))
+
+;; ── State ──────────────────────────────────────────────────────────
+
+(define STORE-KEY "regrow-genome")
+
+(define (saved-genome)
+  (try
+    (let ((form (read (store/get STORE-KEY))))
+      (for-each
+        (fn (i) (lively? (nth (nth form i) 1)))
+        (list 2 3 4))
+      form)
+    (catch e FIRST-GENOME)))
+
+;; Signal values cross into JS, where symbols become strings, so the genome is
+;; kept as source text and read back when needed.
+(define source    (state (str (saved-genome))))
+(define (genome)  (read @source))
+(define history   (state (list)))
+(define fresh     (state ""))
+(define paused    (state #f))
+
+(define turn-fn    nil)
+(define ink-fn     nil)
+(define weight-fn  nil)
+
+;; ── Strokes ────────────────────────────────────────────────────────
+
+(define STROKES  280)
+(define STEPS    18)
+(define STEP     0.046)
+(define TICK     32)
+(define BURST    16)
+(define GOLDEN   2.399963229728653)
+
+(define clock    0.0)
+(define cursor   0)
+(define pending  0)
+(define strokes  (list))
+
+;; Sunflower spacing: even coverage, and index order runs outward from the
+;; centre, so a change spreads from the middle.
+(define (seed i)
+  (let ((r (* 1.42 (sqrt (/ (+ i 0.5) STROKES)))) (a (* i GOLDEN)))
+    (list (* r (cos a)) (* r (sin a)))))
+
+(define (unit->px v) (int (* 2000 (+ 1.0 v))))
+
+;; Quadratic segments through the midpoints keep thick strokes free of corners.
+(define (trace x y n segments)
+  (if (= n 0)
+    (string/join (reverse segments) "")
+    (let* ((r   (sqrt (+ (* x x) (* y y))))
+           (a   (* 1.4 PI (turn-fn x y r clock)))
+           (nx  (+ x (* STEP (cos a))))
+           (ny  (+ y (* STEP (sin a)))))
+      (trace nx
+        ny
+        (- n 1)
+        (cons
+          f"Q${(unit->px x)} ${(unit->px y)} ${(unit->px (* 0.5 (+ x nx)))} ${(unit->px (* 0.5 (+ y ny)))}"
+          segments)))))
+
+(define (unit v) (+ 0.5 (* 0.5 (sin (* 1.6 v)))))
+
+(define (draw-stroke! stroke)
+  (let* ((el     (nth stroke 0))
+         (x      (nth stroke 1))
+         (y      (nth stroke 2))
+         (r      (nth stroke 3))
+         (hue    (min 3 (int (* 4 (unit (ink-fn x y r clock))))))
+         (width  (int (+ 12 (* 74 (unit (weight-fn x y r clock)))))))
+    (dom/set-attribute! el
+      "d"
+      f"M${(unit->px x)} ${(unit->px y)}${(trace x y STEPS (list))}")
+    (dom/set-attribute! el "class" f"ink${hue}")
+    (dom/set-attribute! el "stroke-width" (number->string width))))
+
+(define (draw-batch! n)
+  (when (> n 0)
+    (draw-stroke! (nth strokes cursor))
+    (set! cursor (modulo (+ cursor 1) STROKES))
+    (draw-batch! (- n 1))))
+
+;; After an edit, redraw everything in a wave from the centre.
+(define (tick)
+  (when (> pending 0)
+    (draw-batch! (min BURST pending))
+    (set! pending (- pending BURST))))
+
+;; Otherwise a stroke is redrawn only when its dash has run off the end of the
+;; path, so the field drifts without any visible jump.
+(define (restart-stroke! stroke)
+  (set! clock (+ clock 0.0022))
+  (draw-stroke! stroke))
+
+(define (compile-genome!)
+  (let ((g (genome)))
+    (set! turn-fn (expr->fn (nth (nth g 2) 1)))
+    (set! ink-fn (expr->fn (nth (nth g 3) 1)))
+    (set! weight-fn (expr->fn (nth (nth g 4) 1)))
+    (set! cursor 0)
+    (set! pending STROKES)
+    (dom/set-attribute! (dom/query "body") "data-paper" (str (nth (nth g 1) 1)))
+    (store/set! STORE-KEY (str g))))
+
+;; ── Actions ────────────────────────────────────────────────────────
+
+(define (path->string path) (string/join (map number->string path) "."))
+
+(define (string->path s)
+  (if (equal? s "") (list) (map string->number (string/split s "."))))
+
+(define (commit! next path)
+  (batch (put! history (take 60 (cons @source @history)))
+    (put! source (str next))
+    (put! fresh (path->string path)))
+  (compile-genome!))
+
+(define (regrow-at! path)
+  (let ((g (genome)))
+    (cond
+      ((null? path) (commit! (grow-genome) path))
+      ((= (first path) 1)
+        (commit! (replace-at g (list 1 1) (next-paper (nth (nth g 1) 1)))
+          (list 1 1)))
+      ((= (length path) 1) (regrow-at! (append path (list 1))))
+      (else (commit! (regrow g path 40) path)))))
+
+(define (handle-code-click ev)
+  (when-let (el (dom/event-target-closest ev "[data-path]"))
+    (regrow-at! (string->path (dom/get-attribute el "data-path")))))
+
+(define (do-new ev)     (regrow-at! (list)))
+(define (do-mutate ev)  (regrow-at! (list/pick (gene-paths (genome)))))
+
+(define (do-undo ev)
+  (when (not (null? @history))
+    (let ((previous (first @history)))
+      (batch (put! history (rest @history))
+        (put! source previous)
+        (put! fresh ""))
+      (compile-genome!))))
+
+(define (do-pause ev)
+  (put! paused (not @paused))
+  (dom/set-attribute! (dom/query "#stage") "class" (if @paused "paused" "")))
+
+(define (handle-key ev)
+  (let ((key (dom/event-key ev)))
+    (cond
+      ((equal? key "n")  (do-new ev))
+      ((equal? key "m")  (do-mutate ev))
+      ((equal? key "u")  (do-undo ev))
+      ((equal? key "p")  (do-pause ev))
+      (else              nil))))
+
+;; ── Typeset source ─────────────────────────────────────────────────
+
+(define (child-path path i)
+  (if (equal? path "") (number->string i) f"${path}.${i}"))
+
+(define (node-class form path)
+  (string-append "node"
+    (if (and (equal? path @fresh) (not (equal? path "")))
+      (if (odd? (length @history)) " fresh-a" " fresh-b")
+      "")))
+
+(define (atom-class form)
+  (cond
+    ((number? form)           "atom number")
+    ((contains? LEAVES form)  "atom variable")
+    (else                     "atom")))
+
+(define (contains? items wanted)
+  (any (fn (item) (equal? item wanted)) items))
+
+;; `closers` carries the parens of enclosing forms down to the last line, so they
+;; stack up at the end as usual in Lisp.
+(define (render-node form path closers)
+  (if (list? form)
+    (let ((wrap?  (> (string-length (str form)) 24))
+          (end    (- (length form) 1)))
+      [:span
+       {:class (string-append (node-class form path) (if wrap? " block" ""))
+        :data-path path}
+       [:span {:class "paren"} "("]
+       [:button
+        {:class "atom head" :type "button" :aria-label f"Regrow ${(str form)}"}
+        (str (first form))]
+       (map
+         (fn (i)
+           [:span
+            {:class (if wrap? "arg wrap" "arg")}
+            (if wrap? "" " ")
+            (render-node (nth form i)
+              (child-path path i)
+              (if (= i end) (string-append ")" closers) ""))])
+         (range 1 (length form)))])
+    [:span
+     {}
+     [:span
+      {:class (node-class form path) :data-path path}
+      [:button
+       {:class       (atom-class form)
+        :type        "button"
+        :aria-label  f"Regrow ${(str form)}"}
+       (str form)]]
+     [:span {:class "paren"} closers]]))
+
+(defcomponent panel
+  ()
+  [:div
+   {:class "panel-inner"}
+   [:div
+    {:class "code" :on-click "handle-code-click"}
+    (render-node (genome) "" "")]
+   [:div
+    {:class "controls"}
+    [:button {:type "button" :on-click "do-new" :title "N"} "New"]
+    [:button {:type "button" :on-click "do-mutate" :title "M"} "Mutate"]
+    [:button
+     {:type "button" :on-click "do-undo" :title "U" :disabled (null? @history)}
+     "Undo"]
+    [:button
+     {:type "button" :on-click "do-pause" :title "P"}
+     (if @paused "Play" "Pause")]]])
+
+;; ── Styles ─────────────────────────────────────────────────────────
+
+(define (paper-css p)
+  (string-append
+    f"body[data-paper='${(:name p)}']{--ground:${(:ground p)};--panel:${(:panel p)};--text:${(:text p)};"
+    (string/join (map-indexed (fn (i ink) f"--ink${i}:${ink};") (:inks p)) "")
+    "}"))
+
+(define BASE-CSS
+  "
+*{box-sizing:border-box}
+html,body{margin:0;height:100%}
+body{background:var(--ground);color:var(--text);
+  font-family:Charter,'Bitstream Charter','Iowan Old Style',Georgia,serif;
+  transition:background-color .9s,color .9s}
+#app{display:grid;grid-template-columns:minmax(320px,33vw) minmax(0,1fr);height:100dvh}
+#panel{background:var(--panel);overflow:auto;transition:background-color .9s}
+.panel-inner{min-height:100%;display:flex;flex-direction:column;justify-content:space-between;
+  gap:40px;padding:clamp(20px,2.6vw,44px)}
+.code{font-size:clamp(19px,1.75vw,30px);line-height:1.4}
+.code button{font:inherit;color:inherit;background:none;border:0;padding:0;margin:0;cursor:pointer}
+.code .variable{font-style:italic}
+.code .head{font-weight:700}
+.paren{opacity:.6}
+.node{border-radius:5px;cursor:pointer;-webkit-box-decoration-break:clone;box-decoration-break:clone}
+.block{display:block}
+.wrap{display:block;padding-left:1.15em}
+.node:hover:not(:has(.node:hover)),.node:has(>button:focus-visible){background:var(--ground);color:var(--on-ground)}
+.fresh-a{animation:fresh-a 1.8s ease-out}
+.fresh-b{animation:fresh-b 1.8s ease-out}
+@keyframes fresh-a{from{background:var(--ground);color:var(--on-ground)}}
+@keyframes fresh-b{from{background:var(--ground);color:var(--on-ground)}}
+.controls{display:flex;flex-wrap:wrap;gap:10px}
+.controls button{font:inherit;font-size:17px;min-height:44px;padding:0 18px;cursor:pointer;
+  color:var(--panel);background:var(--text);border:2px solid var(--text);border-radius:22px}
+.controls button:not(:first-child){color:var(--text);background:none}
+.controls button:hover:not(:disabled){background:var(--ground);border-color:var(--ground);color:var(--on-ground)}
+.controls button:disabled{opacity:.45;cursor:default}
+button:focus-visible{outline:3px solid var(--text);outline-offset:3px}
+body{--on-ground:var(--panel)}
+#stage{min-width:0;overflow:hidden}
+#stage svg{display:block;width:100%;height:100%}
+#stage path{fill:none;stroke-linecap:round;stroke-linejoin:round;stroke-dasharray:78 110}
+.ink0{stroke:var(--ink0)}.ink1{stroke:var(--ink1)}.ink2{stroke:var(--ink2)}.ink3{stroke:var(--ink3)}
+@media (prefers-reduced-motion:no-preference){
+  #stage path{animation:flow 9s linear infinite}
+  #stage.paused path{animation-play-state:paused}
+}
+@media (prefers-reduced-motion:reduce){
+  body,#panel{transition:none}
+  .fresh-a,.fresh-b{animation:none}
+}
+@keyframes flow{from{stroke-dashoffset:82}to{stroke-dashoffset:-106}}
+@media (max-width:760px){
+  #app{grid-template-columns:none;grid-template-rows:56dvh auto;height:auto;min-height:100dvh}
+  #stage{order:-1}
+  #panel{overflow:visible}
+}
+")
+
+;; ── Start ──────────────────────────────────────────────────────────
+
+(define (stroke-path i)
+  [:path
+   {:pathLength "100"
+    :style f"animation-duration:${(+ 6 (modulo (* i 7) 9))}s;animation-delay:-${(modulo (* i 13) 15)}s"}])
+
+(define (start!)
+  (let ((style (dom/create-element "style")))
+    (dom/set-text! style
+      (string-append (string/join (map paper-css PAPERS) "") BASE-CSS))
+    (dom/append-child! (dom/query "head") style))
+  (dom/set-text! (dom/query "title") "Regrow")
+  (sip/render-into! "#app"
+    [:div
+     {:style "display:contents"}
+     [:main {:id "panel"}]
+     [:div {:id "stage"}]])
+  (sip/render-into! "#stage"
+    [:svg
+     {:viewBox              "0 0 4000 4000"
+      :preserveAspectRatio  "xMidYMid slice"
+      :role                 "img"
+      :aria-label           "Flow field drawn by the expression"}
+     (map stroke-path (range STROKES))])
+  (set! strokes
+    (map-indexed
+      (fn (i el)
+        (let* ((p (seed i)) (x (first p)) (y (nth p 1)))
+          (list el x y (sqrt (+ (* x x) (* y y))))))
+      (dom/query-all "#stage path")))
+  (for-each
+    (fn (stroke)
+      (dom/on! (first stroke)
+        "animationiteration"
+        (fn (ev) (restart-stroke! stroke))))
+    strokes)
+  (compile-genome!)
+  (mount! "#panel" "panel")
+  (dom/on! (dom/query "body") "keydown" handle-key)
+  (js/set-interval tick TICK))
+
+(start!)

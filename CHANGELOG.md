@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+
+- Sema code that a host enters outside a runtime quantum (`invokeGlobal` and
+  `invokeCallback` in the browser runtime, `sema_eval::call_value` in Rust) no
+  longer walks whole collections on each native call. Before, a loop with
+  `mutable-array/push!` or `assoc` took quadratic time there, but not through
+  eval. The cause was that the VM searched every argument for closures with
+  open upvalue cells before each native call, even when no such cell existed
+  and even for arguments that the native neither retains nor calls. The VM now
+  skips the search when no frame has an open cell, and otherwise searches only
+  the arguments that the native declares with `with_escaping_args`. Standard
+  library functions that take no callback declare that they retain nothing. A
+  host function without a declaration still has all its arguments searched. The
+  VM also no longer visits everything a callback captured on each callback
+  call, so `(for-each (fn (x) (mutable-array/push! a x)) xs)` is linear too.
+
 ## 2.0.2
 
 ### Performance

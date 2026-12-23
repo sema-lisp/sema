@@ -8,7 +8,7 @@ use sema_core::runtime::{
 use sema_core::ArgsExt;
 use sema_core::{check_arity, SemaError, Value};
 
-use crate::register_fn;
+use crate::{register_fn, register_fn_with_escaping_args};
 
 /// Shared by `__retry-blocking` and `__retry-setup`: validate `thunk` is
 /// callable and pull `{:max-attempts :base-delay-ms :backoff}` out of the
@@ -118,7 +118,7 @@ pub fn register(env: &sema_core::Env) {
     // reserved for host/plain-worker callers. The prelude `retry` wrapper
     // routes runtime context through a Sema-level loop (`__retry-setup` below)
     // that backs off via `async/sleep` instead.
-    register_fn(env, "__retry-blocking", |args| {
+    register_fn_with_escaping_args(env, "__retry-blocking", &[0], |args| {
         check_arity!(args, "retry", 1..=2);
         let thunk = &args[0];
         let (max_attempts, base_delay_ms, backoff) = retry_opts(args)?;

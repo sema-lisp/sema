@@ -569,15 +569,16 @@ fn register_runtime_fn_path_gated0(
     register_runtime_fn_path_gated(env, sandbox, cap, name, &[0], f);
 }
 
+/// Register a native that retains no argument beyond the call and runs no
+/// callback. A native that stores an argument, or that calls one, declares the
+/// position through [`register_fn_with_escaping_args`]; a cooperative
+/// higher-order function uses `list::register_hof`.
 fn register_fn(
     env: &Env,
     name: &str,
     f: impl Fn(&[Value]) -> Result<Value, sema_core::SemaError> + 'static,
 ) {
-    env.set(
-        sema_core::intern(name),
-        Value::native_fn(sema_core::NativeFn::simple(name, f)),
-    );
+    register_fn_with_escaping_args(env, name, &[], f);
 }
 
 fn register_fn_with_escaping_args(

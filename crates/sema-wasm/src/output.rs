@@ -31,6 +31,41 @@ pub(crate) struct PromiseOutputEvent {
     pub(crate) text: String,
 }
 
+/// Join raw writes into one event per line, dropping the newline characters.
+///
+/// `println` writes its text and its newline separately, and `display` writes
+/// fragments of a line. Debugger results list completed lines, so both are
+/// joined here. Text on another stream starts a new line, and a final partial
+/// line is kept.
+pub(crate) fn events_by_line(events: Vec<PromiseOutputEvent>) -> Vec<PromiseOutputEvent> {
+    let mut lines = Vec::new();
+    let mut open: Option<PromiseOutputEvent> = None;
+    for PromiseOutputEvent { stream, text } in events {
+        for (i, part) in text.split('\n').enumerate() {
+            if i > 0 {
+                lines.push(open.take().unwrap_or(PromiseOutputEvent {
+                    stream,
+                    text: String::new(),
+                }));
+            }
+            if part.is_empty() {
+                continue;
+            }
+            if open.as_ref().is_some_and(|line| line.stream != stream) {
+                lines.extend(open.take());
+            }
+            open.get_or_insert_with(|| PromiseOutputEvent {
+                stream,
+                text: String::new(),
+            })
+            .text
+            .push_str(part);
+        }
+    }
+    lines.extend(open);
+    lines
+}
+
 /// Output collected by one compatibility wrapper while its Promise root is
 /// pending. Captures are subscribers, rather than replacements for the public
 /// Promise output sink, because several compatibility calls may overlap.
@@ -184,6 +219,40 @@ mod tests {
 
         assert_eq!(a.take_lines(), ["a"]);
         assert_eq!(b.take_lines(), ["b"]);
+    }
+
+    #[test]
+    fn debugger_events_are_joined_by_line_and_stream() {
+        let raw = [
+            ("stdout", "a"),
+            ("stdout", "b"),
+            ("stdout", "\n"),
+            ("stdout", "\n"),
+            ("stderr", "err"),
+            ("stderr", "\n"),
+            ("stdout", "tail"),
+            ("stderr", "other"),
+        ];
+        let events = raw
+            .map(|(stream, text)| PromiseOutputEvent {
+                stream,
+                text: text.to_string(),
+            })
+            .into();
+        let lines: Vec<_> = events_by_line(events)
+            .into_iter()
+            .map(|line| (line.stream, line.text))
+            .collect();
+        assert_eq!(
+            lines,
+            [
+                ("stdout", "ab".to_string()),
+                ("stdout", String::new()),
+                ("stderr", "err".to_string()),
+                ("stdout", "tail".to_string()),
+                ("stderr", "other".to_string()),
+            ]
+        );
     }
 
     #[test]

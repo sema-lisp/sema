@@ -463,6 +463,14 @@ test('synchronous evalVM points HTTP callers to evalPromise without leaking its 
   expect(result.error).not.toContain('__SEMA_WASM_HTTP__');
 });
 
+test('worker output keeps display fragments on one line and blank lines intact', async ({ page }) => {
+  await page.goto('/?worker');
+  await expect(page.getByTestId('status')).toHaveClass(/status-ready/, { timeout: 20000 });
+  await setCode(page, '(display "a") (display "b") (println "c") (newline) (print-error "e") (display "tail")');
+  await page.getByTestId('run-btn').click();
+  await expect(page.getByTestId('output-line')).toHaveText(['abc', '', '[error] "e"', 'tail']);
+});
+
 test('a synchronous re-entry cannot drive or capture a pending Promise HTTP root', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByTestId('status')).toHaveClass(/status-ready/, { timeout: 20000 });
@@ -506,7 +514,9 @@ test('a synchronous re-entry cannot drive or capture a pending Promise HTTP root
   expect(result.promiseError).toBeNull();
   expect(result.promiseEvents.map(({ stream, text }) => [stream, text])).toEqual([
     ['stdout', 'promise-before'],
+    ['stdout', '\n'],
     ['stdout', 'promise-after'],
+    ['stdout', '\n'],
   ]);
 });
 

@@ -135,6 +135,7 @@ pub struct EvalContext {
     task_context: RefCell<Option<InstalledTaskContext>>,
     legacy_call_env: RefCell<Option<Weak<Env>>>,
     runtime_quantum_active: Cell<bool>,
+    foreign_upvalue_writes: Cell<u64>,
 }
 
 #[derive(Clone)]
@@ -265,7 +266,22 @@ impl EvalContext {
             task_context: RefCell::new(None),
             legacy_call_env: RefCell::new(None),
             runtime_quantum_active: Cell::new(false),
+            foreign_upvalue_writes: Cell::new(0),
         }
+    }
+
+    /// Record that a VM wrote a captured local whose defining frame is not on
+    /// that VM.
+    pub fn note_foreign_upvalue_write(&self) {
+        self.foreign_upvalue_writes
+            .set(self.foreign_upvalue_writes.get().wrapping_add(1));
+    }
+
+    /// Count of [`Self::note_foreign_upvalue_write`] calls. A VM that compares
+    /// the count before and after a native call knows whether its stack slots
+    /// can be out of date.
+    pub fn foreign_upvalue_writes(&self) -> u64 {
+        self.foreign_upvalue_writes.get()
     }
 
     pub fn task_context(&self) -> Option<TaskContextHandle> {

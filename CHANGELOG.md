@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Fixes
+
+- A function sees every `set!` that a closure makes to one of its captured
+  locals. Before, the function read an old value after the closure had been
+  stored with `mutable-array/push!`, `mutable-array/set!`, `mutable-cell/set!`
+  or `context/set`, or had been passed to `for-each`, `map` or `async/spawn`,
+  and was then called directly. For example,
+  `(let ((x 0) (a (mutable-array/new))) (let ((f (fn () (set! x (+ x 1))))) (mutable-array/push! a f) (f) x))`
+  returned 0 instead of 1. The cause was that the closure wrote the new value
+  only to the shared cell, and the function read its stack slot. The closure
+  now writes both. The same stale read is fixed for a closure that a host
+  function calls while an evaluation is running (`invokeGlobal` and
+  `invokeCallback` from a browser render callback).
+
 ## 2.0.2
 
 ### Performance

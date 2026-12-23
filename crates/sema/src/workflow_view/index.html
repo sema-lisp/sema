@@ -106,61 +106,61 @@
   .approval-status[data-tone="error"]{color:var(--error);}
 
   /* pending card */
-  .approval-card{margin:0 20px;border:1px solid var(--amber-dim);background:var(--bg-output);
-    box-shadow:inset 2px 0 0 var(--amber);}
+  .approval-card{margin:0 20px;border:1px solid var(--amber-dim);background:var(--bg-output);}
   .approval-card + .approval-card{margin-block-start:8px;}
-  .approval-head{display:flex;align-items:baseline;gap:10px;padding:8px 12px;min-width:0;
+  .approval-head{display:flex;align-items:baseline;gap:10px;padding:7px 12px;min-width:0;
     border-bottom:1px solid var(--border);background:var(--bg-elevated);}
   .approval-head .aglyph{font-size:12px;line-height:1;flex:0 0 auto;}
   .approval-key{margin:0;font-size:var(--fs-body);font-weight:600;color:var(--text-primary);
     flex:0 0 auto;}
   .approval-where{color:var(--text-tertiary);font-size:var(--fs-meta);min-width:0;
     overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
+  .approval-id{color:var(--text-tertiary);font-size:var(--fs-micro);opacity:.7;
+    font-variant-numeric:tabular-nums;flex:0 0 auto;}
   .approval-state{margin-left:auto;flex:0 0 auto;color:var(--amber);
     font-size:var(--fs-micro);letter-spacing:.7px;text-transform:uppercase;}
-  .approval-body{padding:11px 12px;}
+  .approval-body{padding:10px 12px;}
   .approval-reason{color:var(--text-primary);text-wrap:pretty;max-inline-size:78ch;}
   /* preview is operator-supplied text of unknown length — bound it so one long
      preview cannot push the whole run view off screen. */
   .approval-preview{margin-block-start:8px;padding:7px 10px;background:var(--bg-editor);
-    border-inline-start:2px solid var(--amber-dim);color:var(--text-secondary);
-    font-size:12px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;
-    max-block-size:11em;overflow:auto;}
-  .approval-meta{margin-block-start:8px;color:var(--text-tertiary);font-size:var(--fs-meta);}
+    border:1px solid var(--border);color:var(--text-secondary);
+    font-size:12px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;
+    max-block-size:10em;overflow:auto;}
 
-  /* decision form — one note field at a time; rejecting is a two-step confirm
-     because the reason is mandatory and the first decision written wins. */
-  .approval-form{display:grid;grid-template-columns:minmax(10rem,14rem) minmax(0,1fr) auto;
-    gap:10px;align-items:end;margin-block-start:12px;padding-block-start:11px;
+  /* decision bar — single aligned row; rejecting swaps note for mandatory reason */
+  .approval-form{display:grid;grid-template-columns:minmax(0,1fr) auto auto;
+    gap:8px;align-items:center;margin-block-start:10px;padding-block-start:10px;
     border-block-start:1px solid var(--border);}
-  .approval-field{display:grid;gap:4px;min-inline-size:0;}
+  .approval-field{display:flex;align-items:center;gap:6px;min-inline-size:0;}
   .approval-field label{color:var(--text-tertiary);font-size:var(--fs-micro);letter-spacing:.5px;
-    text-transform:uppercase;}
-  .approval-field input,.approval-field textarea{inline-size:100%;min-inline-size:0;padding:7px 9px;
+    text-transform:uppercase;white-space:nowrap;flex:0 0 auto;}
+  .approval-field input{inline-size:100%;min-inline-size:0;block-size:36px;padding:0 10px;
     border:1px solid var(--border);background:var(--bg-editor);color:var(--text-primary);
-    font:inherit;font-size:var(--fs-small);line-height:1.45;}
-  .approval-field input::placeholder,.approval-field textarea::placeholder{color:var(--text-tertiary);}
-  .approval-field textarea{resize:vertical;min-block-size:2.6rem;max-block-size:9rem;}
-  .approval-field input:focus-visible,.approval-field textarea:focus-visible,
+    font:inherit;font-size:var(--fs-small);line-height:1.4;}
+  .approval-field input::placeholder{color:var(--text-tertiary);}
+  .approval-field.field-actor{inline-size:11rem;}
+  .approval-field.field-reason input{border-color:#4a2828;}
+  .approval-field input:focus-visible,
   .approval-actions button:focus-visible{outline:2px solid var(--border-focus);outline-offset:2px;}
-  .approval-hint{grid-column:1 / -1;color:var(--text-tertiary);font-size:var(--fs-meta);}
-  .approval-actions{display:flex;gap:8px;align-items:end;}
-  .approval-actions button{min-block-size:38px;padding:0 14px;border:1px solid var(--border);
+  .approval-actions{display:flex;gap:6px;align-items:center;}
+  .approval-actions button{block-size:36px;padding:0 14px;border:1px solid var(--border);
     background:var(--bg-elevated);color:var(--text-secondary);font:inherit;font-size:var(--fs-small);
-    letter-spacing:.3px;cursor:pointer;white-space:nowrap;}
+    font-weight:500;letter-spacing:.2px;cursor:pointer;white-space:nowrap;}
   .approval-actions button:hover{background:var(--bg-editor);color:var(--text-primary);}
   .approval-actions button:disabled{cursor:wait;opacity:.5;}
   /* approve is the affirmative action — success green, matching .pill.success */
-  .approval-actions .approve{border-color:#33402a;background:rgba(106,153,85,.12);color:var(--success);}
-  .approval-actions .approve:hover{background:rgba(106,153,85,.2);color:var(--success);}
-  .approval-actions .reject-confirm{border-color:#4a2828;background:rgba(200,85,85,.12);color:var(--error);}
-  .approval-actions .reject-confirm:hover{background:rgba(200,85,85,.2);color:var(--error);}
+  .approval-actions .approve{border-color:#3b5230;background:rgba(106,153,85,.15);color:var(--success);}
+  .approval-actions .approve:hover{background:rgba(106,153,85,.25);color:var(--success);}
+  .approval-actions .reject-start{border-color:#3a2424;color:var(--text-secondary);}
+  .approval-actions .reject-start:hover{border-color:#5a3030;background:rgba(200,85,85,.1);color:var(--error);}
+  .approval-actions .reject-confirm{border-color:#5a3030;background:rgba(200,85,85,.16);color:var(--error);}
+  .approval-actions .reject-confirm:hover{background:rgba(200,85,85,.26);color:var(--error);}
   /* mode toggle: default shows the approve note, reject mode shows the reason */
   .approval-card[data-mode="reject"] .field-note,
   .approval-card[data-mode="reject"] .approve,
   .approval-card[data-mode="reject"] .reject-start,
   .approval-card:not([data-mode="reject"]) .field-reason,
-  .approval-card:not([data-mode="reject"]) .approval-hint,
   .approval-card:not([data-mode="reject"]) .reject-confirm,
   .approval-card:not([data-mode="reject"]) .reject-cancel{display:none;}
   .approval-readonly{margin-block-start:11px;padding-block-start:10px;
@@ -324,7 +324,7 @@
     .header-bar{grid-template-columns:1fr auto;row-gap:8px;}
     .run-status{grid-column:2;justify-self:end;}
     .rollup{grid-column:1 / -1;justify-self:start;}
-    .approval-form{grid-template-columns:minmax(10rem,14rem) minmax(0,1fr);}
+    .approval-form{grid-template-columns:minmax(0,1fr) auto;}
     .approval-actions{grid-column:1 / -1;}
   }
   @media (max-width:720px){
@@ -337,10 +337,11 @@
     .approval-card,.approval-status{margin-inline:14px;}
     .approval-done{padding-inline:14px;}
     .approval-form{grid-template-columns:1fr;}
+    .approval-field.field-actor{inline-size:auto;}
     .approval-actions{grid-column:auto;}
-    .approval-actions button{flex:1;min-block-size:46px;}
+    .approval-actions button{flex:1;block-size:44px;}
     /* iOS zooms a focused control below 16px — keep the decision form at 1rem */
-    .approval-field input,.approval-field textarea{font-size:1rem;}
+    .approval-field input{font-size:1rem;}
   }
   @media (max-width:520px){
     .meta-strip{grid-template-columns:1fr 1fr;}
@@ -378,11 +379,10 @@
     </div>
     <div class="meta-strip">
       <div class="meta-cell"><span class="k">run id</span><span class="v ell tnum" id="m-runid" data-testid="m-runid"></span></div>
-      <div class="meta-cell"><span class="k">workflow</span><span class="v ell" id="m-wf"></span></div>
       <div class="meta-cell"><span class="k">code version</span><span class="v ell tnum" id="m-code" data-testid="m-code"></span></div>
       <div class="meta-cell"><span class="k">started</span><span class="v ell tnum" id="m-started"></span></div>
       <div class="meta-cell">
-        <span class="k">budget (tokens)</span>
+        <span class="k">budget</span>
         <span class="budget-line tnum">
           <span class="bnum" id="m-bud-used">0</span>
           <span class="budget-bar"><i id="m-bud-fill" style="width:0%"></i></span>
@@ -427,7 +427,7 @@
     <span class="kb"><span class="key">⏎</span> open</span>
     <span class="kb"><span class="key">esc</span> collapse</span>
     <span class="kb"><span class="key">tab</span> phase</span>
-    <span class="heritage ell">sema workflows · live · events.jsonl → sqlite</span>
+    <span class="heritage ell">sema workflows</span>
   </div>
 
 </div>
@@ -541,7 +541,7 @@ function project(events){
         const a=agents.get(e.agent_id);
         // args_json is content-gated: a sentinel "gated" means no readable content captured.
         const gated = e.args_json==="gated";
-        if(a) a.tools.push({ seq:e.seq, tool_name:e.tool_name, gated }); break;
+        if(a) a.tools.push({ seq:e.seq, tool_name:e.tool_name, gated, args_json:e.args_json }); break;
       }
       case "checkpoint": {
         const phaseIdx=segmentPhases.get(e.phase_seq);
@@ -705,7 +705,7 @@ function renderDetail(){
       `<span class="r">tok</span><span class="r">tools</span><span class="r">dur</span></div>`;
   } else if(!p.checkpoints.length){
     html += `<div style="padding:16px 18px;color:var(--text-tertiary);font-size:12.5px">`+
-            `Pure-compute phase — no agents journaled.</div>`;
+            `No agents in this phase.</div>`;
   }
 
   for(const a of p.agents){
@@ -756,29 +756,23 @@ function renderDrill(a){
   if(a.has_usage) meta.push(a.cost_usd!=null ? fmtCost(a.cost_usd) : "cost —");
   if(a.dur_ms!=null) meta.push(fmtMs(a.dur_ms));
 
-  // tool twigs: tool_name + presence only (args content-gated off by default)
   let twigs="";
   if(a.tools.length){
     twigs = a.tools.map(t=>
       `<div class="twig"><span class="tg">${G.twig}</span>`+
       `<span class="tname">${esc(t.tool_name)}</span>`+
-      `<span class="tgate">${t.gated?"args content-gated":"args captured"}</span></div>`).join("");
+      (t.gated ? "" : `<span class="tgate">${esc(t.args_json||"")}</span>`)+
+      `</div>`).join("");
   } else {
-    twigs = `<div class="twig" style="color:var(--text-tertiary)">no tool calls journaled</div>`;
+    twigs = `<div class="twig" style="color:var(--text-tertiary)">none</div>`;
   }
 
   // OUTPUT: opaque string/digest, rendered verbatim. Empty-able. NOT parsed for findings.
   const hasOutput = a.output!=null && a.output!=="";
   let digestCls="digest", digestHtml;
-  if(st==="failed"){ digestCls+=" fail"; digestHtml = hasOutput?esc(a.output):"(no output digest)"; }
-  else if(st==="running"){ digestCls+=" run"; digestHtml = "running — no agent.result yet"; }
+  if(st==="failed"){ digestCls+=" fail"; digestHtml = hasOutput?esc(a.output):"(no output)"; }
+  else if(st==="running"){ digestCls+=" run"; digestHtml = "running…"; }
   else digestHtml = hasOutput?esc(a.output):"(empty)";
-
-  // captured panel for the agent's output — honestly opaque
-  const capCls = ["captured", capturedOpen?"open":"", hasOutput?"":"empty"].join(" ");
-  const capBody = hasOutput
-    ? `the agent's output as captured in the journal (length-capped — a very long output is truncated)`
-    : `nothing captured — the agent produced no output`;
 
   return (
     `<div class="drill" data-testid="drill">`+
@@ -786,38 +780,20 @@ function renderDrill(a){
         `<span class="dname">${esc(a.agent_id)}</span>`+
         `<span class="dmeta tnum">${meta.join(" · ")}</span></div>`+
 
-      // PROMPT — never in the journal; honest empty captured panel
       `<div class="drill-sec">`+
-        `<div class="sec-label">Prompt <span class="gate">not in journal</span></div>`+
-        `<div class="captured empty">prompt / system text is never in events.jsonl `+
-        `(only on OTel GenAI spans with content-capture ON — a separate sink)</div>`+
-      `</div>`+
-
-      // TOOL CALLS — names + presence, count from tool_calls table
-      `<div class="drill-sec">`+
-        `<div class="sec-label">Tool calls <span class="note">${a.tools.length} · COUNT(tool_calls)</span></div>`+
+        `<div class="sec-label">Tool calls <span class="note">${a.tools.length}</span></div>`+
         `<div class="twigs">${twigs}</div>`+
-        `<div class="twigs-foot">args_json content-gated off by default · no per-tool duration in vocab</div>`+
       `</div>`+
 
-      // OUTPUT DIGEST — opaque, verbatim, empty-able
       `<div class="drill-sec">`+
-        `<div class="sec-label">${st==="failed"?"Output (failed)":"Output"} `+
-          `<span class="gate">captured</span>`+
-          `<span class="expand" id="cap-toggle">${capturedOpen?"collapse":"explain"}</span></div>`+
+        `<div class="sec-label">${st==="failed"?"Output (failed)":"Output"}</div>`+
         `<div class="${digestCls}">${digestHtml}</div>`+
-        `<div class="${capCls}" id="cap-body">${capBody}</div>`+
       `</div>`+
     `</div>`
   );
 }
 
-function wireDrill(){
-  const t=document.getElementById("cap-toggle");
-  if(t){ t.onclick=()=>{ capturedOpen=!capturedOpen;
-    const b=document.getElementById("cap-body"); if(b) b.classList.toggle("open",capturedOpen);
-    t.textContent=capturedOpen?"collapse":"explain"; }; }
-}
+function wireDrill(){}
 
 /* =========================================================================
    RENDER — event stream (right, the raw jsonl-derived rows)
@@ -1058,28 +1034,25 @@ function approvalForm(row){
     `action="/api/run/${encodedRun}/approvals/${encodedApproval}/decision" `+
     `data-approval-id="${escAttr(id)}" data-testid="approval-form">`+
     `<input type="hidden" name="view_token" value="${escAttr(VIEW_TOKEN)}">`+
-    `<div class="approval-field">`+
-      `<label for="actor-${escAttr(id)}">Actor</label>`+
-      `<input id="actor-${escAttr(id)}" name="actor" maxlength="1024" `+
-        `value="${escAttr(row.default_actor||"")}" required autocomplete="name">`+
-    `</div>`+
     `<div class="approval-field field-note">`+
-      `<label for="comment-${escAttr(id)}">Note (optional)</label>`+
-      `<textarea id="comment-${escAttr(id)}" name="comment" maxlength="1024" rows="1" `+
-        `placeholder="What did you check?"></textarea>`+
+      `<input id="comment-${escAttr(id)}" name="comment" maxlength="1024" `+
+        `aria-label="Note (optional)" placeholder="Optional note…">`+
     `</div>`+
     `<div class="approval-field field-reason">`+
-      `<label for="reason-${escAttr(id)}">Reason for rejection</label>`+
-      `<textarea id="reason-${escAttr(id)}" name="reason" maxlength="1024" rows="1" `+
-        `placeholder="Why is this not safe to run?"></textarea>`+
+      `<input id="reason-${escAttr(id)}" name="reason" maxlength="1024" `+
+        `aria-label="Reason for rejection" placeholder="Reason for rejection (required)…">`+
+    `</div>`+
+    `<div class="approval-field field-actor">`+
+      `<label for="actor-${escAttr(id)}">as</label>`+
+      `<input id="actor-${escAttr(id)}" name="actor" maxlength="1024" `+
+        `value="${escAttr(row.default_actor||"")}" required autocomplete="name">`+
     `</div>`+
     `<div class="approval-actions">`+
       `<button class="approve" type="submit" name="decision" value="approve" ${busy}>Approve</button>`+
       `<button class="reject-start" type="button" ${busy}>Reject</button>`+
-      `<button class="reject-confirm" type="submit" name="decision" value="reject" ${busy}>Confirm rejection</button>`+
+      `<button class="reject-confirm" type="submit" name="decision" value="reject" ${busy}>Confirm reject</button>`+
       `<button class="reject-cancel" type="button" ${busy}>Cancel</button>`+
     `</div>`+
-    `<p class="approval-hint">A reason is required. The first decision written wins and is never replaced.</p>`+
   `</form>`;
 }
 function approvalCard(row){
@@ -1088,12 +1061,12 @@ function approvalCard(row){
       `<span class="aglyph g-warn" aria-hidden="true">${G.pend}</span>`+
       `<h3 class="approval-key">${esc(row.key)}</h3>`+
       `<span class="approval-where">phase ${esc(row.phase||"(root)")} · ${esc(row.requested_at)}</span>`+
+      `<span class="approval-id">${esc(row.approval_id)}</span>`+
       `<span class="approval-state">${esc(row.status)}</span>`+
     `</div>`+
     `<div class="approval-body">`+
       `<div class="approval-reason">${esc(row.reason)}</div>`+
       (row.preview ? `<div class="approval-preview">${esc(row.preview)}</div>` : "")+
-      `<div class="approval-meta">${esc(row.approval_id)}</div>`+
       approvalForm(row)+
     `</div>`+
   `</article>`;
@@ -1215,7 +1188,6 @@ function paintHeader(){
   document.getElementById("r-cost").textContent = r.cost==null ? "$— cost" : "$"+r.cost.toFixed(4);
 
   document.getElementById("m-runid").textContent = M.run.run_id;
-  document.getElementById("m-wf").textContent = M.run.workflow;
   document.getElementById("m-code").textContent = M.run.code_version;
   document.getElementById("m-started").textContent = M.run.started_ts;
 

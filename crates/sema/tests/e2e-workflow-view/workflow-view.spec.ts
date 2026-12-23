@@ -49,13 +49,12 @@ test('center pane: selecting the audit phase shows its 3 agents with model + col
   await expect(page.getByTestId('agent-row').and(page.locator('[data-status="failed"]'))).toHaveCount(1);
 });
 
-test('drill-in details: Prompt / Tool calls / Output digest sections', async ({ page }) => {
+test('drill-in details: Tool calls and Output sections', async ({ page }) => {
   await open(page);
   await page.getByTestId('phase').and(page.locator('[data-phase-name="audit"]')).click();
   await page.getByTestId('agent-row').first().click();
   const drill = page.getByTestId('drill');
   await expect(drill).toBeVisible();
-  await expect(drill).toContainText('Prompt');
   await expect(drill).toContainText('Tool calls');
   await expect(drill).toContainText('Output');
 });

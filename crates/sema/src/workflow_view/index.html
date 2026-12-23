@@ -106,8 +106,7 @@
   .approval-status[data-tone="error"]{color:var(--error);}
 
   /* pending card */
-  .approval-card{margin:0 20px;border:1px solid var(--amber-dim);background:var(--bg-output);
-    box-shadow:inset 2px 0 0 var(--amber);}
+  .approval-card{margin:0 20px;border:1px solid var(--amber-dim);background:var(--bg-output);}
   .approval-card + .approval-card{margin-block-start:8px;}
   .approval-head{display:flex;align-items:baseline;gap:10px;padding:7px 12px;min-width:0;
     border-bottom:1px solid var(--border);background:var(--bg-elevated);}
@@ -125,7 +124,7 @@
   /* preview is operator-supplied text of unknown length — bound it so one long
      preview cannot push the whole run view off screen. */
   .approval-preview{margin-block-start:8px;padding:7px 10px;background:var(--bg-editor);
-    border-inline-start:2px solid var(--amber-dim);color:var(--text-secondary);
+    border:1px solid var(--border);color:var(--text-secondary);
     font-size:12px;line-height:1.55;white-space:pre-wrap;overflow-wrap:anywhere;
     max-block-size:10em;overflow:auto;}
 
@@ -533,7 +532,7 @@ function project(events){
         const a=agents.get(e.agent_id);
         // args_json is content-gated: a sentinel "gated" means no readable content captured.
         const gated = e.args_json==="gated";
-        if(a) a.tools.push({ seq:e.seq, tool_name:e.tool_name, gated }); break;
+        if(a) a.tools.push({ seq:e.seq, tool_name:e.tool_name, gated, args_json:e.args_json }); break;
       }
       case "checkpoint": {
         const p=phaseBySeq.get(e.phase_seq);

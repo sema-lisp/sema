@@ -820,6 +820,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
                     &tool_schemas,
                     max_tool_rounds,
                     on_tool_call.as_ref(),
+                    None, // authorize_tool_call: llm/chat has no per-call authorization hook
                     None, // on_text: llm/chat doesn't stream
                     None, // agent_name
                     conv_scope,

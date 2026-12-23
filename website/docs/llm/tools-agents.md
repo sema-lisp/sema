@@ -120,6 +120,7 @@ An optional third argument takes per-run options. **Passing an options map chang
      :messages prior-history       ; seed the loop with prior conversation
      :memory mem                   ; persistent thread — see Agent Memory
      :on-tool-call observe-tool     ; observe each tool call — see below
+     :authorize-tool-call approve   ; decide whether each tool call runs — see below
      :on-partial keep-partial}))    ; keep the transcript if the run is cancelled
 
 (:response result)   ; => the final answer string
@@ -143,7 +144,26 @@ total.
     (println (:tool e) "→" (:result e) (format "(~ams)" (:duration-ms e)))))
 ```
 
-The event map carries `:event` (`"start"` / `"end"`), `:tool` (the tool name), and `:args`; on `"end"` it adds `:result` (a preview of the return value), `:error` (a boolean), and `:duration-ms`.
+The event map carries `:event` (`"start"` / `"end"`), `:tool-call-id` (the provider's id for the call), `:tool` (the tool name), and `:args`; on `"end"` it adds `:result` (a preview of the return value), `:error` (a boolean), and `:duration-ms`. `:on-tool-call` only observes: its return value and errors are ignored.
+
+**Authorizing tool calls.** `:authorize-tool-call` lets the application decide, per call, whether a tool runs. Sema calls it once for each tool call, after the arguments pass the tool's schema and before the handler runs:
+
+```sema
+(define (approve call)
+  ;; call => {:tool-call-id "call_1" :tool "write-file" :args {:path "a.txt" :mode "w"}}
+  (if (= (:tool call) "read-file") :allow :deny))
+
+(agent/run coder "Tidy the notes" {:authorize-tool-call approve})
+```
+
+- `:args` holds the arguments the handler receives, including declared `:default` values.
+- Only the keyword `:allow` runs the handler. `:deny`, any other value, and an error raised by the callback all fail the call. The model sees the tool result `tool call to 'write-file' was not authorized`; the callback's own error text stays out of the history.
+- A failed authorization does not stop the run: the remaining calls in the same batch are decided one by one. It counts as a tool error, so 5 in a row abort the run.
+- Calls with invalid arguments fail before the callback is asked. Calls blocked by the active policy never reach it.
+- In a cooperative run (inside `async/spawn`, or any runtime task) the callback may wait, for example on `(channel/recv answers)` while a user decides. Cancelling the run while it waits cancels the turn and the handler never runs; a later answer has no effect. Outside a runtime task the callback runs inline and cannot wait.
+- Tools from `mcp/tools->sema` go through the same check, so a refused call sends no request to the MCP server.
+
+The application keeps the policy choices: which calls to ask about, whether to remember an answer, and whether files changed while the user was deciding.
 
 **Keeping the transcript of a cancelled run.** A run stopped with `async/cancel`
 has no return value — `async/await` raises instead — so the conversation it had

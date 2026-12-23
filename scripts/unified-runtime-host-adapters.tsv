@@ -10,7 +10,7 @@ SET_EVAL_CALLBACK	crates/sema/src/lib.rs	1	embedding builder construction instal
 CALL_CALLBACK	crates/sema-core/src/context.rs	5	host-only callback API definition/fallback plus in-file rejection and compatibility tests
 CALL_CALLBACK	crates/sema-core/src/value.rs	1	host-only multimethod dispatch selector; runtime dispatch is structural
 CALL_CALLBACK	crates/sema-eval/src/eval.rs	1	host-only legacy force callback; runtime force uses its structural continuation
-CALL_CALLBACK	crates/sema-llm/src/builtins/agent.rs	5	plain-value tool-loop paths: synchronous tool handler invocation and agent hooks
+CALL_CALLBACK	crates/sema-llm/src/builtins/agent.rs	6	plain-value tool-loop paths: synchronous tool handler invocation, tool authorization and agent hooks
 CALL_CALLBACK	crates/sema-llm/src/builtins/batch.rs	1	plain-value llm/pmap host adapter; the runtime arm dispatches structurally
 CALL_CALLBACK	crates/sema-llm/src/builtins/cassette_bridge.rs	1	non-quantum llm/with-cassette body call; the runtime arm offloads the tape load and calls the body via a structural continuation
 CALL_CALLBACK	crates/sema-llm/src/builtins/complete.rs	1	plain-value on-text streaming chunk callback for host callers

@@ -1,6 +1,21 @@
 # Changelog
 
-## Unreleased
+## 2.1.0
+
+### Features
+
+- `agent/run` accepts an optional `:authorize-tool-call` callback (#190, #192).
+  Before, applications using `agent/run` had no way to ask a user to approve or
+  deny a tool call before the handler ran (`:on-tool-call` only observes, and
+  its return value and errors are ignored), and event maps lacked the provider
+  call ID needed to distinguish identical calls. The callback runs after
+  argument validation and policy checks, receives `{:tool-call-id :tool :args}`
+  (with defaults filled in), and runs the handler only when it returns `:allow`.
+  `:deny`, any other return value, or a callback error returns a generic denial
+  tool result without leaking callback error text into model history. Both the
+  blocking and cooperative tool loops support it (in the cooperative loop the
+  callback can wait on a channel and respects cancellation). `:on-tool-call`
+  start and end events now include `:tool-call-id`.
 
 ### Fixes
 
@@ -18,17 +33,50 @@
   lazily if a later unrecorded `mcp/tools` or `mcp/call` must record.
 - `sema notebook run` and `sema notebook serve` now register MCP client
   builtins (`mcp/connect`, `mcp/tools`, `mcp/tools->sema`, `mcp/call`,
-  `mcp/close`) and the workflow MCP resolver, including across kernel resets.
-  Before, calling `mcp/connect` in a notebook raised `Unbound variable: mcp/connect`.
+  `mcp/close`) and the workflow MCP resolver, including across kernel resets
+  (#204). Before, calling `mcp/connect` in a notebook raised
+  `Unbound variable: mcp/connect`.
 - `sema workflow run`, `sema notebook run`, `sema eval`, and standalone
   embedded binaries now flush any active cassette synchronously before
   `std::process::exit` or `--view`'s loop so `SEMA_LLM_CASSETTE_MODE=record`
-  persists tapes on Linux and Windows as well as macOS.
+  persists tapes on Linux and Windows as well as macOS (#204).
+- Strict cassette replay (`:replay` / `SEMA_LLM_CASSETTE_MODE=replay`) now
+  rejects `llm/batch` and `llm/pmap` instead of calling live providers, skips
+  the response cache lookup during strict replay, falls back to cassette replay
+  when no provider is configured for cache key resolution, and warns on stderr
+  when `SEMA_LLM_CASSETTE` is ignored in a restricted interpreter (#193).
+- Anthropic provider requests now sanitize tool names (such as `notebook/new`)
+  through a collision-safe bidirectional `ToolNameMap` (#194). Before,
+  Anthropic rejected tool names containing slashes. Outgoing tool definitions
+  and `tool_use` blocks use sanitized wire names, and incoming streaming and
+  non-streaming `tool_use` blocks decode back to the original tool name.
+- `sema mcp --check` and MCP tool discovery now sort user `deftool` entries by
+  name instead of returning arbitrary hash-map iteration order, and treat
+  `BrokenPipe` (for example when piping `sema mcp --check` to `head`) as a
+  clean exit (#195).
+- `tools->routes` no longer double-encodes parameter schemas in
+  `/tools/<name>/schema` responses (#196). Before, `param_schema` was serialized
+  to a JSON string and then JSON-encoded again, returning `parameters` as an
+  escaped string instead of a JSON object.
+- `sema workflow run` prints the exact `--resume <run-id>` command when a run
+  fails or is interrupted, and the workflow viewer concatenates
+  `events.resume-*.jsonl` segments so resumed runs update their status and keep
+  checkpoints on their phase (#197). The workflow viewer approval card also uses
+  a compact decision bar and shows captured tool arguments (#198).
+- Promise-driven WASM output (used by the playground and debugger) now preserves
+  line boundaries and terminates error lines on stderr (#199). Before, each
+  streamed fragment created a separate `.output-line` element in the playground.
+- A parked evaluation stopped by an eval deadline now reports the time-budget
+  error instead of `evaluation cancelled: HostStop`, matching the VM's own
+  deadline check.
+- Removed the duplicate `string->number` alias on `string/to-number` in
+  `sema-docs` (which shadowed the standalone `string->number` math entry) and
+  updated `validate()` to reject aliases that collide with entry names.
 - A function sees every `set!` that a closure makes to one of its captured
-  locals. Before, the function read an old value after the closure had been
-  stored with `mutable-array/push!`, `mutable-array/set!`, `mutable-cell/set!`
-  or `context/set`, or had been passed to `for-each`, `map` or `async/spawn`,
-  and was then called directly. For example,
+  locals (#202). Before, the function read an old value after the closure had
+  been stored with `mutable-array/push!`, `mutable-array/set!`,
+  `mutable-cell/set!` or `context/set`, or had been passed to `for-each`, `map`
+  or `async/spawn`, and was then called directly. For example,
   `(let ((x 0) (a (mutable-array/new))) (let ((f (fn () (set! x (+ x 1))))) (mutable-array/push! a f) (f) x))`
   returned 0 instead of 1. The cause was that the closure wrote the new value
   only to the shared cell, and the function read its stack slot. The closure
@@ -40,7 +88,7 @@
 
 - Sema code that a host enters outside a runtime quantum (`invokeGlobal` and
   `invokeCallback` in the browser runtime, `sema_eval::call_value` in Rust) no
-  longer walks whole collections on each native call. Before, a loop with
+  longer walks whole collections on each native call (#201). Before, a loop with
   `mutable-array/push!` or `assoc` took quadratic time there, but not through
   eval. The cause was that the VM searched every argument for closures with
   open upvalue cells before each native call, even when no such cell existed

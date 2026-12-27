@@ -780,3 +780,135 @@ fn sandbox_denies_connect_even_during_cassette_replay() {
 
     let _ = std::fs::remove_dir_all(tape.parent().unwrap());
 }
+
+#[test]
+fn embedded_interpreter_agent_over_mcp_replays_offline_without_server_or_provider() {
+    let tape = tape_path();
+    let (server, port) = start_http_auth_server();
+    let url = format!("http://127.0.0.1:{port}/mcp");
+
+    // Embedded Rust host via `InterpreterBuilder::new().build()` records an
+    // end-to-end agent turn: LLM tool call -> MCP tools->sema -> LLM final reply.
+    let interp = InterpreterBuilder::new().build();
+    sema_llm::builtins::register_test_provider(Box::new(
+        sema_llm::fake::FakeProvider::builder("fake")
+            .model("fake-model")
+            .tool_call("call_1", "echo", serde_json::json!({ "label": "embedded" }))
+            .reply("agent-finished")
+            .build(),
+    ));
+    let recorded = interp
+        .eval_str(&format!(
+            r#"(llm/with-cassette "{tape}" {{:mode :record}}
+                 (fn ()
+                   (define s (mcp/connect {{:url "{url}"
+                                            :headers {{"Authorization" "Bearer secret-live-token-xyz"}}}}))
+                   (defagent bot
+                     {{:system "Use echo" :model "fake-model"
+                       :tools (mcp/tools->sema s) :max-turns 4}})
+                   (define ans (agent/run bot "echo embedded"))
+                   (mcp/close s)
+                   ans))"#,
+            tape = sema_path(&tape)
+        ))
+        .expect("embedded record run should succeed");
+    assert_eq!(recorded.as_str(), Some("agent-finished"));
+
+    // Shut down the MCP server and install an LLM provider that errors if called.
+    drop(server);
+    let replay_interp = InterpreterBuilder::new().build();
+    sema_llm::builtins::register_test_provider(Box::new(
+        sema_llm::fake::FakeProvider::builder("fake")
+            .model("fake-model")
+            .error(sema_llm::types::LlmError::Api {
+                status: 500,
+                message: "provider must not be called on replay".into(),
+            })
+            .build(),
+    ));
+    let replayed = replay_interp
+        .eval_str(&format!(
+            r#"(llm/with-cassette "{tape}" {{:mode :replay}}
+                 (fn ()
+                   (define s (mcp/connect {{:url "{url}"}}))
+                   (defagent bot
+                     {{:system "Use echo" :model "fake-model"
+                       :tools (mcp/tools->sema s) :max-turns 4}})
+                   (define ans (agent/run bot "echo embedded"))
+                   (mcp/close s)
+                   ans))"#,
+            tape = sema_path(&tape)
+        ))
+        .expect("embedded replay must succeed with dead MCP server and failing LLM provider");
+    assert_eq!(replayed, recorded);
+
+    let _ = std::fs::remove_dir_all(tape.parent().unwrap());
+}
+
+#[test]
+fn notebook_engine_with_mcp_factory_records_resets_and_replays_offline() {
+    let tape = tape_path();
+    let (server, port) = start_http_auth_server();
+    let url = format!("http://127.0.0.1:{port}/mcp");
+
+    let factory: sema_notebook::InterpreterFactory = std::sync::Arc::new(|| {
+        let sandbox = Sandbox::allow_all();
+        let interpreter = sema_eval::Interpreter::new_with_sandbox(&sandbox);
+        sema_mcp::register_mcp_builtins(&interpreter.global_env, &sandbox);
+        interpreter
+    });
+
+    let mut nb = sema_notebook::Notebook::new("MCP Cassette Test");
+    let c1 = nb.add_code_cell(&format!(
+        r#"(define s (mcp/connect {{:url "{url}"
+                                    :headers {{"Authorization" "Bearer secret-live-token-xyz"}}}}))"#
+    ));
+    let c2 = nb.add_code_cell(r#"(list (length (mcp/tools s)) (mcp/call s "echo" {:label "nb"}))"#);
+    let c3 = nb.add_code_cell("(mcp/close s) (llm/cassette-save)");
+
+    let mut engine = sema_notebook::Engine::with_factory(nb, factory);
+    // Ambient cassette (the same scope `SEMA_LLM_CASSETTE` installs) is inherited
+    // by every cell root via `LlmDynScope`.
+    install_cassette(Cassette::load(tape.clone(), CassetteMode::Record));
+    assert_eq!(
+        engine
+            .eval_cell(&c1)
+            .expect("record cell 1")
+            .output
+            .output_type,
+        sema_notebook::format::OutputType::Value
+    );
+    let rec_out = engine.eval_cell(&c2).expect("record cell 2");
+    assert_eq!(rec_out.output.display, r#"(1 "nb#1")"#);
+    let save_out = engine.eval_cell(&c3).expect("record cell 3");
+    assert_eq!(save_out.output.display, "#t");
+    take_cassette().expect("cassette active").save().unwrap();
+
+    // Stop server, reset kernel (proves factory re-registers mcp/* builtins),
+    // strip auth headers from cell 1, install :replay, and re-run offline.
+    drop(server);
+    engine.reset();
+    engine.notebook.cells[0].source = format!(r#"(define s (mcp/connect {{:url "{url}"}}))"#);
+    install_cassette(Cassette::load(tape.clone(), CassetteMode::Replay));
+    assert_eq!(
+        engine
+            .eval_cell(&c1)
+            .expect("replay cell 1")
+            .output
+            .output_type,
+        sema_notebook::format::OutputType::Value
+    );
+    let rep_out = engine.eval_cell(&c2).expect("replay cell 2");
+    assert_eq!(rep_out.output.display, r#"(1 "nb#1")"#);
+    assert_eq!(
+        engine
+            .eval_cell(&c3)
+            .expect("replay cell 3")
+            .output
+            .output_type,
+        sema_notebook::format::OutputType::Value
+    );
+    take_cassette();
+
+    let _ = std::fs::remove_dir_all(tape.parent().unwrap());
+}

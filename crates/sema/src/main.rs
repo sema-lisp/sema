@@ -948,6 +948,15 @@ fn build_interpreter(sandbox: &sema_core::Sandbox) -> Interpreter {
     interpreter
 }
 
+/// Flush any pending cassette entries synchronously before `std::process::exit`
+/// or a long-lived viewer loop, because `std::process::exit` skips thread-local
+/// destructors on Linux and Windows.
+pub(crate) fn flush_active_cassette() {
+    if let Some(mut cassette) = sema_llm::builtins::take_cassette() {
+        let _ = cassette.save();
+    }
+}
+
 /// Install a process-wide Ctrl-C handler that cancels every live root on this
 /// interpreter's persistent runtime, replacing the native CLI's former
 /// reliance on `check_interrupt` polling (that TLS stays for wasm's SAB-cancel
@@ -1185,6 +1194,7 @@ fn main() {
 
     // Check for embedded archive before parsing CLI args
     if let Some(exit_code) = build::try_run_embedded() {
+        flush_active_cassette();
         std::process::exit(exit_code);
     }
 

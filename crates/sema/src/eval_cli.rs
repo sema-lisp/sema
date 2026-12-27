@@ -159,6 +159,7 @@ pub(crate) fn run_eval(
                 });
             } else {
                 print_error(&e);
+                crate::flush_active_cassette();
                 std::process::exit(1);
             }
         }

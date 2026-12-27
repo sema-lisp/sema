@@ -35,6 +35,7 @@ use axum::{Json, Router};
 use serde::Deserialize;
 
 use crate::bridge::{BridgeError, EngineHandle};
+use crate::engine::InterpreterFactory;
 use crate::format::{CellType, Notebook};
 use crate::render;
 use crate::ui;
@@ -60,6 +61,16 @@ struct AppState {
 
 /// Start the notebook HTTP server.
 pub async fn serve(notebook_path: Option<PathBuf>, host: &str, port: u16) {
+    serve_with(notebook_path, host, port, None).await;
+}
+
+/// Start the notebook HTTP server using an optional host interpreter factory.
+pub async fn serve_with(
+    notebook_path: Option<PathBuf>,
+    host: &str,
+    port: u16,
+    factory: Option<InterpreterFactory>,
+) {
     let (notebook, nb_path) = match &notebook_path {
         Some(path) => {
             if path.exists() {
@@ -93,7 +104,7 @@ pub async fn serve(notebook_path: Option<PathBuf>, host: &str, port: u16) {
         );
     }
 
-    let engine = EngineHandle::spawn(notebook, nb_path).unwrap_or_else(|e| {
+    let engine = EngineHandle::spawn_with(notebook, nb_path, factory).unwrap_or_else(|e| {
         eprintln!("Failed to start notebook engine: {e}");
         std::process::exit(1);
     });

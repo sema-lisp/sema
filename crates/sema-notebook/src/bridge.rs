@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use tokio::sync::{mpsc, oneshot};
 
-use crate::engine::CancelToken;
+use crate::engine::{CancelToken, InterpreterFactory};
 use crate::format::{CellType, Notebook};
 use crate::render;
 
@@ -110,6 +110,16 @@ impl EngineHandle {
     /// spawned thread) lets the failure surface to the caller instead of
     /// panicking on a detached thread and leaving a silent, dead server.
     pub fn spawn(notebook: Notebook, notebook_path: Option<PathBuf>) -> Result<Self, String> {
+        Self::spawn_with(notebook, notebook_path, None)
+    }
+
+    /// Spawn the engine on a dedicated OS thread with an optional host
+    /// interpreter factory (reused on kernel reset).
+    pub fn spawn_with(
+        notebook: Notebook,
+        notebook_path: Option<PathBuf>,
+        factory: Option<InterpreterFactory>,
+    ) -> Result<Self, String> {
         let (tx, mut rx) = mpsc::channel::<EngineRequest>(64);
         let (cancel_tx, cancel_rx) = std::sync::mpsc::sync_channel(1);
 
@@ -132,7 +142,10 @@ impl EngineHandle {
         sema_eval::spawn_host_thread("sema-notebook-engine", move || {
             use crate::engine::Engine;
 
-            let mut engine = Engine::new(notebook);
+            let mut engine = match factory {
+                Some(factory) => Engine::with_factory(notebook, factory),
+                None => Engine::new(notebook),
+            };
             if cancel_tx.send(engine.cancel_token()).is_err() {
                 return;
             }

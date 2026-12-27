@@ -4,6 +4,26 @@
 
 ### Fixes
 
+- Cassettes now record and replay the full MCP client lifecycle (`mcp/connect`,
+  `mcp/tools`, `mcp/tools->sema`, `mcp/call`, `mcp/close`) and workflow `:mcp`
+  resolution offline without credentials (#203, #204). Before, tapes stored only
+  `mcp-call` entries, so replaying an MCP script still opened a socket or
+  spawned a subprocess and failed without a reachable server and a valid token.
+  Cassettes now write additive `v: 1` `mcp-connect` (`initialize` result) and
+  `mcp-tools` (`tools/list` array) entries keyed by a SHA-256 hash of the
+  credential-free server identity (`:headers` and `:env` are excluded and never
+  written to disk). In `:replay` mode, `mcp/connect` opens a replay-only handle
+  that never touches the network or OAuth token stores; in `:auto` mode, a
+  recorded `mcp/connect` stays offline while calls hit the tape and connects
+  lazily if a later unrecorded `mcp/tools` or `mcp/call` must record.
+- `sema notebook run` and `sema notebook serve` now register MCP client
+  builtins (`mcp/connect`, `mcp/tools`, `mcp/tools->sema`, `mcp/call`,
+  `mcp/close`) and the workflow MCP resolver, including across kernel resets.
+  Before, calling `mcp/connect` in a notebook raised `Unbound variable: mcp/connect`.
+- `sema workflow run`, `sema notebook run`, `sema eval`, and standalone
+  embedded binaries now flush any active cassette synchronously before
+  `std::process::exit` or `--view`'s loop so `SEMA_LLM_CASSETTE_MODE=record`
+  persists tapes on Linux and Windows as well as macOS.
 - A function sees every `set!` that a closure makes to one of its captured
   locals. Before, the function read an old value after the closure had been
   stored with `mutable-array/push!`, `mutable-array/set!`, `mutable-cell/set!`

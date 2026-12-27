@@ -37,9 +37,13 @@ impl Drop for CassetteState {
 }
 
 impl sema_core::McpCassetteRecordTarget for CassetteState {
-    fn record(&self, key: &str, value: &serde_json::Value) {
+    fn record(&self, kind: sema_core::McpCassetteKind, key: &str, value: &serde_json::Value) {
         self.borrow_mut()
-            .record_entry(crate::cassette::TapeEntry::from_mcp_call(key, value));
+            .record_entry(crate::cassette::TapeEntry::from_mcp(
+                kind.as_str(),
+                key,
+                value,
+            ));
     }
 }
 

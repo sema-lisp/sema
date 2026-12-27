@@ -12,8 +12,9 @@ pub mod tools;
 
 pub use builtins::{
     browser_open_allowed, close_handle, connect_from_config, connect_send, gated_browser_opener,
-    host_capability_allowed, register_connected, register_mcp_builtins, ConnectFailure,
-    ConnectOpts, ConnectedClient,
+    host_capability_allowed, plan_connect_cassette, register_connected, register_mcp_builtins,
+    register_replayed_connection, ConnectFailure, ConnectOpts, ConnectedClient,
+    DeferredBearerResolver, WorkflowConnectCassettePlan,
 };
 pub use client::{McpClient, McpClientConfig, McpHttpConfig};
 pub use client_auth::{login_interactive, mcp_list, mcp_login, mcp_login_token, mcp_logout};

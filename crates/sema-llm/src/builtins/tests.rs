@@ -1295,6 +1295,54 @@ fn a_replay_rejected_by_the_output_policy_charges_the_recorded_usage_on_complete
 }
 
 #[test]
+fn mcp_cassette_decide_rejects_kind_mismatch_and_reports_strictness() {
+    let path = std::env::temp_dir().join(format!(
+        "sema-mcp-kind-mismatch-{}.jsonl",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_file(&path);
+
+    install_cassette(crate::cassette::Cassette::load(
+        path.clone(),
+        crate::cassette::CassetteMode::Record,
+    ));
+    let recorder = match mcp_cassette_decide(sema_core::McpCassetteKind::Connect, "shared-key") {
+        Some(sema_core::McpCassetteDecision::Record(r)) => r,
+        _ => panic!("expected Record"),
+    };
+    recorder.record(&serde_json::json!({"protocolVersion": "2025-11-25"}));
+    take_cassette().unwrap().save().unwrap();
+
+    // Replay mode: matching kind returns strict=true; wrong kind returns Miss.
+    install_cassette(crate::cassette::Cassette::load(
+        path.clone(),
+        crate::cassette::CassetteMode::Replay,
+    ));
+    match mcp_cassette_decide(sema_core::McpCassetteKind::Connect, "shared-key") {
+        Some(sema_core::McpCassetteDecision::Replay { strict, .. }) => assert!(strict),
+        _ => panic!("expected strict Replay for matching kind"),
+    }
+    assert!(matches!(
+        mcp_cassette_decide(sema_core::McpCassetteKind::Call, "shared-key"),
+        Some(sema_core::McpCassetteDecision::Miss)
+    ));
+    drop(take_cassette());
+
+    // Auto mode: matching kind returns strict=false.
+    install_cassette(crate::cassette::Cassette::load(
+        path.clone(),
+        crate::cassette::CassetteMode::Auto,
+    ));
+    match mcp_cassette_decide(sema_core::McpCassetteKind::Connect, "shared-key") {
+        Some(sema_core::McpCassetteDecision::Replay { strict, .. }) => assert!(!strict),
+        _ => panic!("expected non-strict Replay in :auto mode"),
+    }
+    drop(take_cassette());
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
 fn a_replay_rejected_by_the_output_policy_charges_the_recorded_usage_on_stream() {
     let path = record_blocked_tape("stream");
     let _policy = replay_blocked_tape(&path);

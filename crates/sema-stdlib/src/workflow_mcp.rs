@@ -421,7 +421,7 @@ fn parse_persist(alias: &str, spec_map: &BTreeMap<Value, Value>) -> Result<McpPe
 pub struct AuthGrant {
     pub scopes: Vec<String>,
     pub expires_at: Option<u64>,
-    /// One of `"cached"`, `"refreshed"`, `"consented"`.
+    /// One of `"cached"`, `"refreshed"`, `"consented"`, `"cassette"`.
     pub source: String,
 }
 

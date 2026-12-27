@@ -63,4 +63,4 @@ IO_BLOCK_ON	crates/sema-stdlib/src/http.rs	1	top-level synchronous http path on 
 IO_BLOCK_ON	crates/sema-stdlib/src/ws.rs	5	host synchronous websocket connect/send/recv/close on a host thread (non-quantum)
 IO_BLOCK_ON	crates/sema-stdlib/src/server.rs	4	host synchronous server request/response ops on a host thread (non-quantum)
 IO_BLOCK_ON	crates/sema-mcp/src/builtins.rs	9	host/worker MCP connection ops (connect/list-tools/call/close via one close_connection_blocking/login/reauth) driven off the VM thread on a plain worker; the two OAuth legs run io_block_on inside blocking-tier offload closures
-IO_BLOCK_ON	crates/sema/src/workflow_mcp.rs	3	workflow MCP connect/refresh driven via io_block_on on a plain worker, off the VM thread
+IO_BLOCK_ON	crates/sema/src/workflow_mcp.rs	2	workflow MCP connect/refresh driven via io_block_on on a plain worker, off the VM thread

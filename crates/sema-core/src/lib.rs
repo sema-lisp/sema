@@ -74,7 +74,7 @@ pub use json::{
 pub use lasso::Spur;
 pub use mcp_cassette::{
     clear_mcp_cassette_hook, mcp_cassette_decide, set_mcp_cassette_hook, McpCassetteDecision,
-    McpCassetteRecordTarget, McpCassetteRecorder,
+    McpCassetteKind, McpCassetteRecordTarget, McpCassetteRecorder,
 };
 pub use mutable_ops::{mutable_array_get, mutable_array_set};
 pub use output_hook::{

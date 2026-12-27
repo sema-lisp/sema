@@ -494,20 +494,24 @@ A tool that reports `isError` surfaces as an error the agent loop feeds back to 
 
 ### Deterministic testing (cassettes)
 
-MCP `tools/call` results record and replay through the same **cassette** tape as LLM calls, so an agent-over-MCP flow can be captured once and replayed offline (no network, no live server) in CI. Record a session, then replay it:
+MCP client operations (`mcp/connect`, `mcp/tools`, `mcp/tools->sema`, and `mcp/call`) record and replay through the same **cassette** tape as LLM calls, so an agent-over-MCP flow can be captured once and replayed offline (no network, no live server, no credentials) in CI. Record a session, then replay it:
 
 ```sema
-;; Record: real calls run and their results are taped.
+;; Record: live handshake, tools/list, and tools/call results are written to the tape.
 (llm/cassette-load "tape.ndjson" {:mode :record})
-(define s (mcp/connect {:url "https://mcp.example.com/mcp"}))
+(define s (mcp/connect {:url "https://mcp.example.com/mcp"
+                        :headers {"Authorization" "Bearer …"}}))
+(mcp/tools s)
 (mcp/call s "search" {:q "hello"})
+(mcp/close s)
 (llm/cassette-save)
 
-;; Replay: the same call is served from the tape without touching the network.
+;; Replay: connect, tools/list, tools/call, and close run offline from the tape —
+;; no server connection and no valid token required.
 (llm/cassette-load "tape.ndjson" {:mode :replay})
 ```
 
-A call is keyed by a hash of the server identity + tool name + arguments; a replay with no matching entry is a hard "miss" so drift is caught. (`SEMA_LLM_CASSETTE=tape.ndjson SEMA_LLM_CASSETTE_MODE=replay` installs a tape process-wide for a test suite.)
+Each entry is keyed by a hash of the server identity (URL for HTTP; command, args, and cwd for stdio — `:headers` and `:env` are excluded from the key and never written to the tape), plus tool name and arguments for `mcp/call`. In `:replay` mode, a missing `mcp-connect`, `mcp-tools`, or `mcp-call` entry is a hard "miss" so drift is caught without opening a socket or spawning a process. In `:auto` mode, a recorded `mcp/connect` stays offline while calls hit the tape and connects lazily if a new unrecorded call needs to be recorded. (`SEMA_LLM_CASSETTE=tape.ndjson SEMA_LLM_CASSETTE_MODE=replay` installs a tape process-wide for a test suite.)
 
 ### Troubleshooting
 

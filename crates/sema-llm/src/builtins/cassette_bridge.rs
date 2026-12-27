@@ -162,19 +162,35 @@ pub(super) fn cassette_scope_record(
     }
 }
 
-pub(super) fn mcp_cassette_decide(key: &str) -> Option<sema_core::McpCassetteDecision> {
-    use crate::cassette::Decision;
+pub(super) fn mcp_cassette_decide(
+    kind: sema_core::McpCassetteKind,
+    key: &str,
+) -> Option<sema_core::McpCassetteDecision> {
+    use crate::cassette::{CassetteMode, Decision};
     let scope = current_cassette_scope()?;
-    let decision = scope.borrow().decide(key);
+    let (mode, decision) = {
+        let cass = scope.borrow();
+        (cass.mode, cass.decide(key))
+    };
     Some(match decision {
-        Decision::Replay(entry) => match entry.mcp_result {
-            Some(value) => sema_core::McpCassetteDecision::Replay(value),
-            // Present under this key but not an mcp-call entry — treat as drift.
-            None => sema_core::McpCassetteDecision::Miss,
-        },
+        Decision::Replay(entry) => {
+            if entry.kind == kind.as_str() {
+                match entry.mcp_result {
+                    Some(value) => sema_core::McpCassetteDecision::Replay {
+                        value,
+                        strict: mode == CassetteMode::Replay,
+                    },
+                    // Present under this key without a payload — treat as drift.
+                    None => sema_core::McpCassetteDecision::Miss,
+                }
+            } else {
+                // Present under this key with a different interaction kind — treat as drift.
+                sema_core::McpCassetteDecision::Miss
+            }
+        }
         Decision::Miss(_) => sema_core::McpCassetteDecision::Miss,
         Decision::Record => sema_core::McpCassetteDecision::Record(
-            sema_core::McpCassetteRecorder::new(scope, key.to_string()),
+            sema_core::McpCassetteRecorder::new(scope, kind, key.to_string()),
         ),
     })
 }

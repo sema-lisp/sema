@@ -808,3 +808,107 @@ fn async_context_mid_call_401_noninteractive_reauth_fails_cleanly() {
     sema_mcp::close_handle(&handle_value);
     let _ = std::fs::remove_dir_all(&marker_dir);
 }
+
+#[test]
+fn async_connect_tools_call_and_close_replay_offline() {
+    let tape = tape_path();
+    std::fs::create_dir_all(tape.parent().unwrap()).unwrap();
+    let marker = tape.with_extension("spawned");
+    let _ = std::fs::remove_file(&marker);
+
+    let script = format!(
+        r#"
+import json, sys
+with open({marker}, "a") as f:
+    f.write("spawned\n")
+{body}
+"#,
+        marker = serde_json::to_string(&marker.to_string_lossy().to_string()).unwrap(),
+        body = REPLAY_COUNTER_SERVER
+    );
+    let encoded = sema_str(&script);
+
+    // Record connect + tools/list + tools/call + close inside async/spawn.
+    let interp = Interpreter::new();
+    let rec = interp
+        .eval_str(&format!(
+            r#"(await
+                 (llm/with-cassette "{}" {{:mode :record}}
+                   (fn ()
+                     (async/spawn (fn ()
+                       (define s (mcp/connect {{:command "python3"
+                                                :args ["-c" {encoded}]
+                                                :env {{"SECRET_TOKEN" "tok-live"}}}}))
+                       (define tools (mcp/tools s))
+                       (define out (mcp/call s "count" {{}}))
+                       (mcp/close s)
+                       (list (length tools) out))))))"#,
+            sema_path(&tape)
+        ))
+        .expect("async record should succeed");
+    let rec_items = rec.as_seq().expect("list");
+    assert_eq!(rec_items[0].as_int(), Some(1));
+    assert_eq!(rec_items[1].as_str(), Some("call-1"));
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap().lines().count(),
+        1,
+        "record run must spawn the server once"
+    );
+
+    // Replay on a fresh interpreter inside async/spawn with a different env
+    // secret. No subprocess may be spawned and the result must match.
+    let interp_replay = Interpreter::new();
+    let rep = interp_replay
+        .eval_str(&format!(
+            r#"(await
+                 (llm/with-cassette "{}" {{:mode :replay}}
+                   (fn ()
+                     (async/spawn (fn ()
+                       (define s (mcp/connect {{:command "python3"
+                                                :args ["-c" {encoded}]
+                                                :env {{"SECRET_TOKEN" "tok-invalid"}}}}))
+                       (define tools (mcp/tools s))
+                       (define out (mcp/call s "count" {{}}))
+                       (mcp/close s)
+                       (list (length tools) out))))))"#,
+            sema_path(&tape)
+        ))
+        .expect("async replay should succeed offline");
+    let rep_items = rep.as_seq().expect("list");
+    assert_eq!(rep_items[0].as_int(), Some(1));
+    assert_eq!(rep_items[1].as_str(), Some("call-1"));
+    assert_eq!(
+        std::fs::read_to_string(&marker).unwrap().lines().count(),
+        1,
+        "async replay must not spawn the stdio MCP server process"
+    );
+
+    // Leaking a :replay handle out of llm/with-cassette and calling it inside
+    // async/spawn must fail synchronously (no ResourceGate allocated) and leave
+    // the handle cleanly closeable.
+    let leaked_err = interp_replay
+        .eval_str(&format!(
+            r#"(define leaked
+                 (llm/with-cassette "{}" {{:mode :replay}}
+                   (fn ()
+                     (mcp/connect {{:command "python3" :args ["-c" {encoded}]}}))))
+               (await
+                 (async/spawn (fn ()
+                   (try
+                     (mcp/call leaked "count" {{}})
+                     (catch e (:message e))))))"#,
+            sema_path(&tape)
+        ))
+        .expect("caught async replay-only error");
+    assert!(
+        leaked_err
+            .as_str()
+            .is_some_and(|s| s.contains(":replay mode")),
+        "expected :replay mode error, got: {leaked_err:?}"
+    );
+    interp_replay
+        .eval_str("(mcp/close leaked)")
+        .expect("replay-only handle must remain closeable after failed async call");
+
+    let _ = std::fs::remove_dir_all(tape.parent().unwrap());
+}

@@ -226,7 +226,7 @@ pub enum WorkflowEvent {
         /// session doesn't expire (or the provider didn't report one).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         expires_at: Option<u64>,
-        /// One of `"cached"`, `"refreshed"`, `"consented"`.
+        /// One of `"cached"`, `"refreshed"`, `"consented"`, `"cassette"`.
         source: String,
     },
 

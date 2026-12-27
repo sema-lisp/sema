@@ -30,8 +30,9 @@ use sema_mcp::oauth::scoped::{store_encryption_key, MemoryStore, ScopedFileStore
 use sema_mcp::oauth::store::{self, StoredCredentials, TokenSet, TokenStore};
 use sema_mcp::{
     browser_open_allowed, close_handle, connect_from_config, connect_send, gated_browser_opener,
-    host_capability_allowed, login_interactive, register_connected, ConnectFailure, ConnectOpts,
-    ConnectedClient,
+    host_capability_allowed, login_interactive, plan_connect_cassette, register_connected,
+    register_replayed_connection, ConnectFailure, ConnectOpts, ConnectedClient,
+    DeferredBearerResolver, WorkflowConnectCassettePlan,
 };
 use sema_stdlib::workflow_mcp::{
     self, AuthGrant, McpAuthDecl, McpDecl, McpPersist, McpSpecDecl, ServerResolution,
@@ -128,10 +129,47 @@ impl WorkflowMcpResolver for RealResolver {
         run_id: &str,
     ) -> Box<PreparedExternalOperation> {
         // Capture the VM-thread authority (sandbox capabilities, interactive-auth
-        // config, browser opener) BEFORE offloading — the worker's own
-        // sandbox/opener thread-locals are a separate, default set.
+        // config, browser opener, and active cassette decisions) BEFORE offloading
+        // — the worker's own thread-locals are a separate, default set.
         let cfg = ResolveConfig::capture();
-        let decls = decls.to_vec();
+        let mut slots = Vec::with_capacity(decls.len());
+        let mut worker_decls = Vec::new();
+        for decl in decls {
+            let spec_cfg = spec_config_value(&decl.spec, None);
+            match plan_connect_cassette(&spec_cfg, cfg.network_allowed, cfg.process_allowed) {
+                WorkflowConnectCassettePlan::Replay {
+                    identity,
+                    config_json,
+                    strict,
+                } => {
+                    slots.push(ResolvePlanSlot::Replay {
+                        alias: decl.alias.clone(),
+                        identity,
+                        config_json,
+                        opts: ConnectOpts {
+                            interactive_auth: false,
+                            allowed_tools: allowed_tools(decl),
+                        },
+                        strict,
+                        browser_allowed: cfg.browser_allowed,
+                        auth: replay_auth_grant(decl),
+                        bearer_resolver: (!strict)
+                            .then(|| deferred_workflow_bearer_resolver(decl, workflow, run_id))
+                            .flatten(),
+                    });
+                }
+                WorkflowConnectCassettePlan::Failed(reason) => {
+                    slots.push(ResolvePlanSlot::Failed {
+                        alias: decl.alias.clone(),
+                        reason,
+                    });
+                }
+                WorkflowConnectCassettePlan::Live(recorder) => {
+                    slots.push(ResolvePlanSlot::Live { recorder });
+                    worker_decls.push(decl.clone());
+                }
+            }
+        }
         let workflow = workflow.to_string();
         let run_id = run_id.to_string();
 
@@ -139,7 +177,7 @@ impl WorkflowMcpResolver for RealResolver {
             .expect("workflow mcp resolve completion kind is nonzero");
         let resource =
             InterruptibleResource::new("workflow/mcp-resolve", Box::new(ResolveCancelHook));
-        let decoder = Box::new(ResolveDecoder);
+        let decoder = Box::new(ResolveDecoder { slots });
 
         // The job is a SYNCHRONOUS blocking closure (not one `io_block_on`'d
         // future), for a hard reason: the resolve calls `login_interactive`, which
@@ -156,7 +194,7 @@ impl WorkflowMcpResolver for RealResolver {
         // closing any connection it had opened — no handle registered, no leak.
         let prepared =
             PreparedExternalOperation::interruptible_blocking(kind, decoder, resource, move || {
-                let outs = resolve_all_send(&decls, &workflow, &run_id, &cfg);
+                let outs = resolve_all_send(&worker_decls, &workflow, &run_id, &cfg);
                 Ok(Box::new(outs) as SendPayload)
             });
         Box::new(prepared)
@@ -433,15 +471,7 @@ fn resolve_authenticated_http_send(
     }
 
     if stored.tokens.refresh_token.is_some() {
-        let login_config = LoginConfig {
-            mcp_url: url,
-            resource_metadata_url: None,
-            requested_scope: stored.tokens.scope.as_deref(),
-            preconfigured_client_id: auth.client_id.as_deref(),
-        };
-        sema_llm::http::ensure_crypto_provider();
-        let http = reqwest::Client::new();
-        match sema_io::io_block_on(login::refresh(&http, &login_config, &stored)) {
+        match refresh_stored_tokens(url, auth, &stored) {
             Ok(tokens) => {
                 stored.tokens = tokens;
                 let _ = scoped_store.save(&stored);
@@ -499,11 +529,99 @@ fn connect_with_token_send(
     }
 }
 
+/// Per-server VM-thread cassette plan carried into [`ResolveDecoder`]. Holds no
+/// Sema `Value` (`McpCassetteRecorder` retains only host JSON tape state), so
+/// `ResolveDecoder`'s GC trace stays edge-free.
+enum ResolvePlanSlot {
+    Replay {
+        alias: String,
+        identity: String,
+        config_json: serde_json::Value,
+        opts: ConnectOpts,
+        strict: bool,
+        browser_allowed: bool,
+        auth: Option<AuthGrant>,
+        bearer_resolver: Option<DeferredBearerResolver>,
+    },
+    Failed {
+        alias: String,
+        reason: String,
+    },
+    Live {
+        recorder: Option<sema_core::McpCassetteRecorder>,
+    },
+}
+
+fn replay_auth_grant(decl: &McpDecl) -> Option<AuthGrant> {
+    decl.auth.as_ref().map(|auth| AuthGrant {
+        scopes: auth.scopes.clone(),
+        expires_at: None,
+        source: "cassette".to_string(),
+    })
+}
+
+/// Refresh an expired stored OAuth token on a plain host/worker thread (off the
+/// runtime quantum). Shared by sync resolve, offloaded resolve, and deferred
+/// `:auto` cassette token resolution.
+fn refresh_stored_tokens(
+    url: &str,
+    auth: &McpAuthDecl,
+    stored: &StoredCredentials,
+) -> Result<TokenSet, String> {
+    let login_config = LoginConfig {
+        mcp_url: url,
+        resource_metadata_url: None,
+        requested_scope: stored.tokens.scope.as_deref(),
+        preconfigured_client_id: auth.client_id.as_deref(),
+    };
+    sema_llm::http::ensure_crypto_provider();
+    let http = reqwest::Client::new();
+    sema_io::io_block_on(login::refresh(&http, &login_config, stored))
+}
+
+/// Build an on-demand bearer-token resolver for an authenticated workflow `:mcp`
+/// server opened as a deferred `:auto` cassette hit. Never touches token stores
+/// or the network unless a later call misses the tape and triggers lazy connect.
+fn deferred_workflow_bearer_resolver(
+    decl: &McpDecl,
+    workflow: &str,
+    run_id: &str,
+) -> Option<DeferredBearerResolver> {
+    let auth = decl.auth.clone()?;
+    let McpSpecDecl::Http { url, .. } = &decl.spec else {
+        return None;
+    };
+    let decl = decl.clone();
+    let url = url.clone();
+    let workflow = workflow.to_string();
+    let run_id = run_id.to_string();
+    Some(Arc::new(move || {
+        let scoped_store = store_for(decl.persist, &workflow, &run_id)?;
+        let Some(mut stored) = load_or_import_creds(&*scoped_store, &decl, &url) else {
+            return Ok(None);
+        };
+        let now = store::now_unix();
+        if !stored.tokens.is_expired(now, EXPIRY_SKEW_SECS) {
+            return Ok(Some(stored.tokens.access_token));
+        }
+        if stored.tokens.refresh_token.is_some() {
+            let tokens = refresh_stored_tokens(&url, &auth, &stored)
+                .map_err(|err| format!("token refresh failed for {url}: {err}"))?;
+            stored.tokens = tokens;
+            let _ = scoped_store.save(&stored);
+            return Ok(Some(stored.tokens.access_token));
+        }
+        Ok(None)
+    }))
+}
+
 /// VM-thread decoder for the resolve offload: registers each `Connected` client
 /// into the `CONNECTIONS` table (minting its opaque handle `Value`) and encodes
 /// the `Vec<ServerResolution>` into the resumed `Value` — the only place a
 /// `Value` is built. Holds no `Value`, so its trace is edge-free.
-struct ResolveDecoder;
+struct ResolveDecoder {
+    slots: Vec<ResolvePlanSlot>,
+}
 
 impl Trace for ResolveDecoder {
     fn trace(&self, _sink: &mut dyn FnMut(GcEdge<'_>)) -> bool {
@@ -522,26 +640,85 @@ impl CompletionDecoder for ResolveDecoder {
         })?;
         let outs = downcast_send_payload::<Vec<SendResolution>>(payload, "workflow/mcp-resolve")
             .map_err(|failure| SemaError::eval(failure.message().to_string()))?;
-        let resolutions: Vec<ServerResolution> =
-            outs.into_iter().map(register_send_resolution).collect();
+        let live_count = self
+            .slots
+            .iter()
+            .filter(|slot| matches!(slot, ResolvePlanSlot::Live { .. }))
+            .count();
+        if outs.len() != live_count {
+            return Err(SemaError::eval(format!(
+                "workflow/mcp-resolve: worker returned {} resolutions, expected {live_count}",
+                outs.len()
+            )));
+        }
+        let mut outs_iter = outs.into_iter();
+        let mut resolutions = Vec::with_capacity(self.slots.len());
+        for slot in self.slots {
+            match slot {
+                ResolvePlanSlot::Replay {
+                    alias,
+                    identity,
+                    config_json,
+                    opts,
+                    strict,
+                    browser_allowed,
+                    auth,
+                    bearer_resolver,
+                } => {
+                    let handle = register_replayed_connection(
+                        identity,
+                        config_json,
+                        &opts,
+                        strict,
+                        browser_allowed,
+                        bearer_resolver,
+                    );
+                    resolutions.push(ServerResolution::Connected {
+                        alias,
+                        handle,
+                        auth,
+                    });
+                }
+                ResolvePlanSlot::Failed { alias, reason } => {
+                    resolutions.push(ServerResolution::Failed { alias, reason });
+                }
+                ResolvePlanSlot::Live { recorder } => {
+                    let res = outs_iter.next().ok_or_else(|| {
+                        SemaError::eval(
+                            "workflow/mcp-resolve: worker returned fewer resolutions than planned",
+                        )
+                    })?;
+                    resolutions.push(register_send_resolution(res, recorder));
+                }
+            }
+        }
         Ok(workflow_mcp::encode_resolutions(&resolutions))
     }
 }
 
-/// Register one `Send` outcome on the VM thread, minting the opaque handle for a
-/// `Connected`.
-fn register_send_resolution(res: SendResolution) -> ServerResolution {
+/// Register one `Send` outcome on the VM thread, recording its `initialize`
+/// result when a cassette recorder is active and minting the opaque handle for
+/// a `Connected` server.
+fn register_send_resolution(
+    res: SendResolution,
+    recorder: Option<sema_core::McpCassetteRecorder>,
+) -> ServerResolution {
     match res {
         SendResolution::Connected {
             alias,
             connected,
             opts,
             auth,
-        } => ServerResolution::Connected {
-            alias,
-            handle: register_connected(*connected, &opts),
-            auth,
-        },
+        } => {
+            if let Some(recorder) = recorder {
+                recorder.record(connected.init_result());
+            }
+            ServerResolution::Connected {
+                alias,
+                handle: register_connected(*connected, &opts),
+                auth,
+            }
+        }
         SendResolution::NeedsAuth {
             alias,
             url,
@@ -582,6 +759,49 @@ impl CancelHook for ResolveCancelHook {
 }
 
 fn resolve_one(decl: &McpDecl, workflow: &str, run_id: &str) -> ServerResolution {
+    let spec_cfg = spec_config_value(&decl.spec, None);
+    match plan_connect_cassette(
+        &spec_cfg,
+        host_capability_allowed(Caps::NETWORK),
+        host_capability_allowed(Caps::PROCESS),
+    ) {
+        WorkflowConnectCassettePlan::Replay {
+            identity,
+            config_json,
+            strict,
+        } => {
+            let opts = ConnectOpts {
+                interactive_auth: false,
+                allowed_tools: allowed_tools(decl),
+            };
+            let handle = register_replayed_connection(
+                identity,
+                config_json,
+                &opts,
+                strict,
+                browser_open_allowed(),
+                (!strict)
+                    .then(|| deferred_workflow_bearer_resolver(decl, workflow, run_id))
+                    .flatten(),
+            );
+            return ServerResolution::Connected {
+                alias: decl.alias.clone(),
+                handle,
+                auth: replay_auth_grant(decl),
+            };
+        }
+        WorkflowConnectCassettePlan::Failed(reason) => {
+            return ServerResolution::Failed {
+                alias: decl.alias.clone(),
+                reason,
+            };
+        }
+        WorkflowConnectCassettePlan::Live(_recorder) => {
+            // Live connects route through `connect_from_config` -> `connect_with_opts`,
+            // which records the `mcp-connect` entry once the connection succeeds.
+        }
+    }
+
     match (&decl.spec, &decl.auth) {
         // Stdio never speaks OAuth (declared_mcp already forbids :auth there);
         // HTTP without :auth is bring-your-own (:headers) or genuinely open.
@@ -846,15 +1066,7 @@ fn resolve_authenticated_http(
     }
 
     if stored.tokens.refresh_token.is_some() {
-        let login_config = LoginConfig {
-            mcp_url: url,
-            resource_metadata_url: None,
-            requested_scope: stored.tokens.scope.as_deref(),
-            preconfigured_client_id: auth.client_id.as_deref(),
-        };
-        sema_llm::http::ensure_crypto_provider();
-        let http = reqwest::Client::new();
-        match sema_io::io_block_on(login::refresh(&http, &login_config, &stored)) {
+        match refresh_stored_tokens(url, auth, &stored) {
             Ok(tokens) => {
                 stored.tokens = tokens;
                 let _ = scoped_store.save(&stored);

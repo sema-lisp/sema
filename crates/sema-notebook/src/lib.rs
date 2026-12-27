@@ -26,6 +26,6 @@ pub mod server;
 pub mod ui;
 pub mod vfs;
 
-pub use engine::Engine;
+pub use engine::{Engine, InterpreterFactory};
 pub use format::Notebook;
-pub use server::serve;
+pub use server::{serve, serve_with};

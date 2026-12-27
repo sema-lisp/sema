@@ -1,25 +1,39 @@
-use crate::print_cli_warning;
+use std::sync::Arc;
+
 use crate::NotebookCommands;
-use crate::{die, print_cli_error};
+use crate::{die, flush_active_cassette, print_cli_error, print_cli_warning};
+
+fn notebook_interpreter_factory() -> sema_notebook::InterpreterFactory {
+    Arc::new(|| {
+        let sandbox = sema_core::Sandbox::allow_all();
+        let interpreter = sema_eval::Interpreter::new_with_sandbox(&sandbox);
+        sema_mcp::register_mcp_builtins(&interpreter.global_env, &sandbox);
+        sema::workflow_mcp::register_real_resolver();
+        interpreter
+    })
+}
 
 pub(crate) fn run_notebook_command(command: NotebookCommands) {
     match command {
         NotebookCommands::Serve { file, host, port } => {
             let path = file.map(std::path::PathBuf::from);
+            let factory = notebook_interpreter_factory();
             tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .build()
                 .expect("Failed to create tokio runtime")
-                .block_on(sema_notebook::serve(path, &host, port));
+                .block_on(sema_notebook::serve_with(path, &host, port, Some(factory)));
         }
         NotebookCommands::Run { file, cells } => {
             let path = std::path::Path::new(&file);
-            let mut engine = match sema_notebook::Engine::from_file(path) {
-                Ok(e) => e,
+            let notebook = match sema_notebook::Notebook::load(path) {
+                Ok(nb) => nb,
                 Err(e) => {
                     die(e);
                 }
             };
+            let mut engine =
+                sema_notebook::Engine::with_factory(notebook, notebook_interpreter_factory());
 
             // Collect the code cell IDs to evaluate, either specific indices
             // (--cells 1,3,5) or all code cells.
@@ -99,6 +113,8 @@ pub(crate) fn run_notebook_command(command: NotebookCommands) {
             if let Err(e) = engine.notebook.save(path) {
                 print_cli_warning(format!("could not save: {e}"));
             }
+
+            flush_active_cassette();
 
             if had_error {
                 std::process::exit(1);

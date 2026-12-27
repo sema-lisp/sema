@@ -53,7 +53,8 @@ impl CassetteMode {
 pub struct TapeEntry {
     /// Tape format version (migration hook).
     pub v: u32,
-    /// Interaction kind — `"complete"` today; open for `"stream"`/`"embed"`/`"mcp-call"`.
+    /// Interaction kind — `"complete"`, `"stream"`, `"embed"`, `"mcp-connect"`,
+    /// `"mcp-tools"`, or `"mcp-call"`.
     pub kind: String,
     /// Request hash (the matching key).
     pub key: String,
@@ -84,7 +85,8 @@ pub struct TapeEntry {
     /// For `kind:"embed"` — the recorded embedding vectors (one per input text).
     #[serde(default)]
     pub embeddings: Vec<Vec<f64>>,
-    /// For `kind:"mcp-call"` — the recorded `tools/call` result JSON.
+    /// For `kind:"mcp-connect"`, `"mcp-tools"`, or `"mcp-call"` — the recorded
+    /// MCP JSON payload (`initialize` result, `tools/list` array, or `tools/call` result).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_result: Option<serde_json::Value>,
 }
@@ -116,12 +118,13 @@ impl TapeEntry {
         }
     }
 
-    /// Tape entry for an MCP `tools/call`: the recorded result JSON, keyed by a
-    /// hash of the server identity + tool + arguments.
-    pub fn from_mcp_call(key: &str, result: &serde_json::Value) -> TapeEntry {
+    /// Tape entry for an MCP interaction (`"mcp-connect"`, `"mcp-tools"`, or
+    /// `"mcp-call"`): the recorded JSON payload, keyed by a hash of the server
+    /// identity (plus tool + arguments for `mcp-call`).
+    pub fn from_mcp(kind: &str, key: &str, result: &serde_json::Value) -> TapeEntry {
         TapeEntry {
             v: 1,
-            kind: "mcp-call".to_string(),
+            kind: kind.to_string(),
             key: key.to_string(),
             content: String::new(),
             provider: String::new(),
@@ -137,6 +140,12 @@ impl TapeEntry {
             embeddings: Vec::new(),
             mcp_result: Some(result.clone()),
         }
+    }
+
+    /// Tape entry for an MCP `tools/call`: the recorded result JSON, keyed by a
+    /// hash of the server identity + tool + arguments.
+    pub fn from_mcp_call(key: &str, result: &serde_json::Value) -> TapeEntry {
+        Self::from_mcp("mcp-call", key, result)
     }
 
     /// Tape entry for a streamed completion: the chunk sequence plus the final response.

@@ -520,3 +520,215 @@ fn expired_token_with_rejected_refresh_regates_to_needs_auth() {
 
     let _ = std::fs::remove_dir_all(&run_dir);
 }
+
+// ── (6) cassette record → replay offline without credentials or server ───────
+
+/// RAII guard that removes a fixed set of workflow/cassette env vars on drop,
+/// keeping env cleanup panic-safe across tests in this binary.
+struct WorkflowEnvGuard {
+    keys: &'static [&'static str],
+}
+
+impl Drop for WorkflowEnvGuard {
+    fn drop(&mut self) {
+        drop(sema_llm::builtins::take_cassette());
+        for key in self.keys {
+            std::env::remove_var(key);
+        }
+    }
+}
+
+fn run_workflow_with_cassette(
+    src: &str,
+    run_dir: &Path,
+    run_id: &str,
+    auth_key: Option<&str>,
+    tape: &str,
+    mode: &str,
+    via_runtime: bool,
+) -> RunOutput {
+    let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let _env_guard = WorkflowEnvGuard {
+        keys: &[
+            "SEMA_WORKFLOW_FIXED_TS",
+            "SEMA_WORKFLOW_RUN_ID",
+            "SEMA_WORKFLOW_RUN_DIR",
+            "SEMA_WORKFLOW_CODE_VERSION",
+            "SEMA_WORKFLOW_ARGS_JSON",
+            "SEMA_MCP_AUTH_KEY",
+            "SEMA_LLM_CASSETTE",
+            "SEMA_LLM_CASSETTE_MODE",
+        ],
+    };
+
+    std::env::set_var("SEMA_WORKFLOW_FIXED_TS", "0");
+    std::env::set_var("SEMA_WORKFLOW_RUN_ID", run_id);
+    std::env::set_var("SEMA_WORKFLOW_RUN_DIR", run_dir);
+    std::env::set_var("SEMA_WORKFLOW_CODE_VERSION", "");
+    std::env::set_var("SEMA_WORKFLOW_ARGS_JSON", "{}");
+    std::env::remove_var("SEMA_WORKFLOW_RESUME");
+    match auth_key {
+        Some(key) => std::env::set_var("SEMA_MCP_AUTH_KEY", key),
+        None => std::env::remove_var("SEMA_MCP_AUTH_KEY"),
+    }
+    std::env::set_var("SEMA_LLM_CASSETTE", tape);
+    std::env::set_var("SEMA_LLM_CASSETTE_MODE", mode);
+
+    let interp = InterpreterBuilder::new().build();
+    sema::workflow_mcp::register_real_resolver();
+    if via_runtime {
+        let wrapped = format!("(await (async/spawn (fn () {src})))");
+        interp
+            .eval_str(&wrapped)
+            .expect("async workflow evaluation must succeed");
+    } else {
+        interp
+            .eval_str(src)
+            .expect("sync workflow evaluation must succeed");
+    }
+    interp
+        .eval_str("(llm/cassette-save)")
+        .expect("cassette save must succeed");
+
+    let run = run_dir.join(run_id);
+    let events = std::fs::read_to_string(run.join("events.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str(l).expect("valid event json"))
+        .collect();
+    let result = std::fs::read_to_string(run.join("result.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(serde_json::Value::Null);
+    RunOutput { events, result }
+}
+
+#[test]
+fn workflow_mcp_cassette_replays_offline_without_credentials_or_server() {
+    let (server, port) = start_server();
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let run_dir = temp_run_dir("cassette-replay");
+    let tape = run_dir.join("workflow-tape.ndjson");
+    let tape_lit = tape.to_string_lossy().replace('\\', "/");
+    let auth_key = auth_key_hex();
+
+    // Record run (via runtime quantum, exercising RealResolver::resolve_prepared).
+    let rec_run_id = "e2e-cassette-record";
+    seed_run_scoped_credential(
+        &run_dir,
+        rec_run_id,
+        &url,
+        "valid-token-abc",
+        None,
+        Some(3600),
+    );
+    let src = format!(
+        r#"
+        (defworkflow triage
+          "test"
+          {{:budget {{:usd 1.0}}
+            :mcp {{srv {{:url "{url}" :auth {{:scopes ["mcp:tools"]}} :persist :run}}}}}}
+          (phase "Use")
+          (checkpoint :tools (length (mcp/tools srv)))
+          (checkpoint :out (mcp/call srv "ping" {{}}))
+          {{:status :success :tools (checkpoint :tools) :out (checkpoint :out)}})
+        "#
+    );
+
+    let rec_out = run_workflow_with_cassette(
+        &src,
+        &run_dir,
+        rec_run_id,
+        Some(&auth_key),
+        &tape_lit,
+        "record",
+        true,
+    );
+    assert_eq!(rec_out.result["status"], "success");
+    assert_eq!(rec_out.result["tools"], 1);
+    assert_eq!(rec_out.result["out"], "pong");
+
+    // Incremental :auto run with a new unrecorded call while the server is still
+    // running: mcp-connect hits the tape (deferred), and the new call lazily
+    // resolves the run-scoped OAuth token and records the new result.
+    let auto_run_id = "e2e-cassette-auto-miss";
+    seed_run_scoped_credential(
+        &run_dir,
+        auto_run_id,
+        &url,
+        "valid-token-abc",
+        None,
+        Some(3600),
+    );
+    let src_extended = format!(
+        r#"
+        (defworkflow triage
+          "test"
+          {{:budget {{:usd 1.0}}
+            :mcp {{srv {{:url "{url}" :auth {{:scopes ["mcp:tools"]}} :persist :run}}}}}}
+          (phase "Use")
+          (checkpoint :tools (length (mcp/tools srv)))
+          (checkpoint :first (mcp/call srv "ping" {{}}))
+          (checkpoint :second (mcp/call srv "ping" {{:extra "new"}}))
+          {{:status :success
+            :tools (checkpoint :tools)
+            :first (checkpoint :first)
+            :second (checkpoint :second)}})
+        "#
+    );
+    let auto_out = run_workflow_with_cassette(
+        &src_extended,
+        &run_dir,
+        auto_run_id,
+        Some(&auth_key),
+        &tape_lit,
+        "auto",
+        true,
+    );
+    assert_eq!(auto_out.result["status"], "success");
+    assert_eq!(auto_out.result["tools"], 1);
+    assert_eq!(auto_out.result["first"], "pong");
+    assert_eq!(auto_out.result["second"], "pong");
+    let auto_granted = events_of(&auto_out.events, "auth.granted");
+    assert_eq!(auto_granted.len(), 1);
+    assert_eq!(
+        auto_granted[0]["source"], "cassette",
+        ":auto run with mcp-connect on tape must start deferred via cassette"
+    );
+
+    // Shut down the server completely before replaying.
+    drop(server);
+
+    // Replay on BOTH sync (resolve) and runtime-quantum (resolve_prepared) paths:
+    // dead URL, fresh run_ids with NO credentials and NO SEMA_MCP_AUTH_KEY.
+    for (rep_run_id, via_runtime) in [
+        ("e2e-cassette-replay-sync", false),
+        ("e2e-cassette-replay-async", true),
+    ] {
+        let rep_out = run_workflow_with_cassette(
+            &src_extended,
+            &run_dir,
+            rep_run_id,
+            None,
+            &tape_lit,
+            "replay",
+            via_runtime,
+        );
+        assert_eq!(rep_out.result["status"], "success");
+        assert_eq!(rep_out.result["tools"], 1);
+        assert_eq!(rep_out.result["first"], "pong");
+        assert_eq!(rep_out.result["second"], "pong");
+        let granted = events_of(&rep_out.events, "auth.granted");
+        assert_eq!(granted.len(), 1);
+        assert_eq!(granted[0]["server"], "srv");
+        assert_eq!(granted[0]["source"], "cassette");
+        assert!(events_of(&rep_out.events, "auth.required").is_empty());
+    }
+
+    // Tape must never contain the bearer token.
+    let tape_text = std::fs::read_to_string(&tape).expect("read tape");
+    assert!(!tape_text.contains("valid-token-abc"));
+
+    let _ = std::fs::remove_dir_all(&run_dir);
+}

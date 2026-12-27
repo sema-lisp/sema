@@ -61,6 +61,7 @@ Cassettes cover the everyday LLM calls. Each is matched and replayed independent
 | `agent/run` and tool loops | ✅ | **each turn is saved separately**, so a full multi-turn run (model → tool call → result → final answer) replays exactly — your tool handlers still run on replay |
 | `llm/stream` (streaming) | ✅ | the text chunks are saved and replayed in order — see [Streaming](#streaming-in-detail) |
 | `llm/embed` (embeddings) | ✅ | the vectors are saved and replayed byte-for-byte |
+| `mcp/connect`, `mcp/tools`, `mcp/tools->sema`, `mcp/call` | ✅ | the `initialize` handshake, `tools/list`, and `tools/call` results replay offline with no live MCP server or credentials |
 | `llm/batch`, `llm/pmap` | ❌ | not recorded. In `:replay` mode they raise an error instead of calling a live provider; use `async/map` with `llm/complete` |
 
 A note on **agents**: because each model turn is recorded on its own, your tools execute
@@ -250,6 +251,9 @@ appendable, and reviewable in a pull request. There's one line per saved call, a
 {"v":1,"kind":"complete","key":"a1b2…","content":"Hello","model":"gpt-5-mini","prompt_tokens":12,"completion_tokens":1}
 {"v":1,"kind":"stream","key":"c3d4…","content":"Hi there","model":"gpt-5-mini","chunks":["Hi"," there"],"completion_tokens":2}
 {"v":1,"kind":"embed","key":"e5f6…","model":"text-embedding-3-small","embeddings":[[0.01,-0.02,0.03]]}
+{"v":1,"kind":"mcp-connect","key":"mcp-connect-789a…","mcp_result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"example","version":"1.0"}}}
+{"v":1,"kind":"mcp-tools","key":"mcp-tools-bcde…","mcp_result":[{"name":"search","description":"Search items","inputSchema":{"type":"object"}}]}
+{"v":1,"kind":"mcp-call","key":"mcp-f012…","mcp_result":{"content":[{"type":"text","text":"result"}],"isError":false}}
 ```
 
 Only the **answer** is saved, looked up by a fingerprint (`key`) of the request. The

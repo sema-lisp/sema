@@ -1276,6 +1276,11 @@ pub(crate) fn run_workflow_command(command: WorkflowCommands, sandbox: &sema_cor
         }
     };
 
+    // Flush any recorded cassette entries synchronously before `--view`'s
+    // infinite sleep or `std::process::exit` (which skips TLS destructors on
+    // Linux and Windows).
+    crate::flush_active_cassette();
+
     // With `--view`, keep the viewer up so the finished run can be inspected.
     if view {
         println!("\nRun complete — viewer live at http://127.0.0.1:{view_port}  (Ctrl-C to stop)");

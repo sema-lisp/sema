@@ -70,8 +70,8 @@ use sema_core::runtime::{
     RuntimeResponse, SendPayload, Trace, WaitKind,
 };
 use sema_core::{
-    check_arity, in_runtime_quantum, ArgsExt, Caps, Env, NativeFn, Sandbox, SemaError,
-    ToolDefinition, Value,
+    check_arity, in_runtime_quantum, ArgsExt, Caps, Env, McpCassetteDecision, McpCassetteKind,
+    McpCassetteRecorder, NativeFn, Sandbox, SemaError, ToolDefinition, Value,
 };
 
 use crate::client::{McpClient, McpClientConfig, McpHttpConfig};
@@ -188,11 +188,84 @@ impl BrowserAuthority {
 
 static HANDLE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
-/// A live MCP client connection. Holds only the transport — the identity/
-/// auth-mode/tool-allowlist facts that must be readable WITHOUT a checkout
-/// live in [`ConnMeta`] instead (see `ConnEntry`).
-struct McpConnection {
-    client: McpClient,
+/// Optional callback invoked on a blocking worker when a deferred (`:auto`
+/// cassette-hit) handle needs to materialize a live connection and requires a
+/// bearer token resolved out-of-band (for example from a workflow's scoped
+/// OAuth token store). Never called when all operations hit the tape.
+pub type DeferredBearerResolver =
+    std::sync::Arc<dyn Fn() -> Result<Option<String>, String> + Send + Sync>;
+
+/// Connection spec saved for a deferred (`:auto` cassette-hit) handle so a
+/// later unrecorded `mcp/tools` or `mcp/call` can materialize a real
+/// `McpClient` on demand.
+#[derive(Clone)]
+struct DeferredConnect {
+    config_json: serde_json::Value,
+    browser_allowed: bool,
+    bearer_resolver: Option<DeferredBearerResolver>,
+}
+
+/// Transport state for a registered MCP connection. Holds only the transport or
+/// deferred connect spec — the identity/auth-mode/tool-allowlist facts that must
+/// be readable WITHOUT a checkout live in [`ConnMeta`] instead (see `ConnEntry`).
+enum McpConnection {
+    Live(Box<McpClient>),
+    Deferred(DeferredConnect),
+}
+
+impl McpConnection {
+    fn live(client: McpClient) -> Self {
+        Self::Live(Box::new(client))
+    }
+
+    fn is_deferred(&self) -> bool {
+        matches!(self, Self::Deferred(_))
+    }
+
+    /// Return a mutable reference to the live `McpClient`, materializing a
+    /// `Deferred` connection on first live use. If the deferred connect fails,
+    /// `self` remains `Deferred` so the slot is not left in a broken state.
+    async fn ensure_live(&mut self, interactive_auth: bool) -> Result<&mut McpClient, String> {
+        if let Self::Deferred(spec) = self {
+            let mut config_json = spec.config_json.clone();
+            if let Some(resolver) = spec.bearer_resolver.clone() {
+                let token = sema_io::io_offload_blocking(move || resolver()).await?;
+                if let Some(token) = token {
+                    if let Some(obj) = config_json.as_object_mut() {
+                        let headers = obj
+                            .entry("headers")
+                            .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+                        if !headers.is_object() {
+                            *headers = serde_json::Value::Object(serde_json::Map::new());
+                        }
+                        if let Some(headers_map) = headers.as_object_mut() {
+                            headers_map.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
+                            headers_map.insert(
+                                "Authorization".to_string(),
+                                serde_json::Value::String(format!("Bearer {token}")),
+                            );
+                        }
+                    }
+                }
+            }
+            let opts = ConnectOpts {
+                interactive_auth,
+                allowed_tools: None,
+            };
+            let (client, _identity, _init_result) = connect_dispatch_async(
+                config_json,
+                opts,
+                BrowserAuthority::from_allowed(spec.browser_allowed),
+            )
+            .await
+            .map_err(connect_outcome_to_error_string)?;
+            *self = Self::live(client);
+        }
+        match self {
+            Self::Live(client) => Ok(client),
+            Self::Deferred(_) => unreachable!("deferred connection was just materialized"),
+        }
+    }
 }
 
 // ── Step 0 (task brief): compile-time Send gate ─────────────────────────────
@@ -241,10 +314,11 @@ struct ConnMeta {
 /// cancelled mid-call, or once `mcp/close` finishes — any further use errors
 /// with the reason, naming a reconnect hint (see [`tombstone_error`]).
 enum Slot {
-    // Boxed: `McpConnection` (an `McpClient`, which nests a transport enum
-    // wide enough to trip clippy's large-enum-variant lint against the unit
-    // `CheckedOut` variant) shouldn't inflate every `Slot` on the stack.
+    // Boxed: `McpConnection` shouldn't inflate every `Slot` on the stack.
     Available(Box<McpConnection>),
+    /// Opened from a cassette hit in strict `:replay` mode: no transport exists
+    /// and none may ever be created.
+    ReplayOnly,
     CheckedOut,
     Tombstone(String),
 }
@@ -275,11 +349,53 @@ fn tombstone_error(reason: &str) -> SemaError {
         .with_hint("reconnect with mcp/connect (or the workflow's :mcp manifest) and retry")
 }
 
+fn replay_only_error(label: &str) -> SemaError {
+    SemaError::eval(format!(
+        "{label}: mcp connection was opened in cassette :replay mode and has no live transport"
+    ))
+    .with_hint(
+        "reconnect outside :replay mode, or re-record the tape with SEMA_LLM_CASSETTE_MODE=record",
+    )
+}
+
+/// Fail early if a connection slot has already been tombstoned, so a closed or
+/// cancelled handle does not serve cassette entries after teardown.
+fn check_not_tombstoned(entry: &ConnEntry) -> Result<(), SemaError> {
+    if let Slot::Tombstone(reason) = &*entry.slot.borrow() {
+        return Err(tombstone_error(reason));
+    }
+    Ok(())
+}
+
+/// Fail early if a connection slot is `ReplayOnly`, so a live operation fails
+/// synchronously on the VM thread without allocating a `ResourceGate`.
+fn check_not_replay_only(entry: &ConnEntry, label: &str) -> Result<(), SemaError> {
+    if matches!(&*entry.slot.borrow(), Slot::ReplayOnly) {
+        return Err(replay_only_error(label));
+    }
+    Ok(())
+}
+
+/// True when the slot is `ReplayOnly` (strict `:replay` mode, no live transport).
+fn is_replay_only_slot(entry: &ConnEntry) -> bool {
+    matches!(&*entry.slot.borrow(), Slot::ReplayOnly)
+}
+
+/// True when the slot owns no live transport (either `ReplayOnly` or an
+/// unmaterialized `Deferred` connection).
+fn slot_has_no_live_transport(entry: &ConnEntry) -> bool {
+    match &*entry.slot.borrow() {
+        Slot::ReplayOnly => true,
+        Slot::Available(conn) => conn.is_deferred(),
+        Slot::CheckedOut | Slot::Tombstone(_) => false,
+    }
+}
+
 /// Attempt to take exclusive ownership of a connection's transport.
 /// `Ok(Some(conn))` — acquired; the slot is now `CheckedOut`.
 /// `Ok(None)` — busy (another call holds it); the caller should retry later.
-/// `Err` — the slot is tombstoned (a prior cancellation/close orphaned it).
-fn try_checkout(entry: &ConnEntry) -> Result<Option<McpConnection>, SemaError> {
+/// `Err` — the slot is tombstoned or replay-only.
+fn try_checkout(entry: &ConnEntry, label: &str) -> Result<Option<McpConnection>, SemaError> {
     let mut slot = entry.slot.borrow_mut();
     match &*slot {
         Slot::Available(_) => {
@@ -288,6 +404,7 @@ fn try_checkout(entry: &ConnEntry) -> Result<Option<McpConnection>, SemaError> {
             };
             Ok(Some(*conn))
         }
+        Slot::ReplayOnly => Err(replay_only_error(label)),
         Slot::CheckedOut => Ok(None),
         Slot::Tombstone(reason) => Err(tombstone_error(reason)),
     }
@@ -389,11 +506,11 @@ fn connect_capability(config_json: &serde_json::Value) -> Caps {
     }
 }
 
-/// Register a live connection under a fresh opaque handle and return the
+/// Register a connection slot under a fresh opaque handle and return the
 /// handle. Always called on the VM thread (touches the `CONNECTIONS`
 /// thread-local) — for the runtime path that means from the completion decoder,
 /// never from inside the offloaded closure.
-fn register_connection(client: McpClient, identity: String, opts: &ConnectOpts) -> Value {
+fn register_slot(slot: Slot, identity: String, opts: &ConnectOpts) -> Value {
     let handle = next_handle();
     let entry = Rc::new(ConnEntry {
         meta: ConnMeta {
@@ -401,7 +518,7 @@ fn register_connection(client: McpClient, identity: String, opts: &ConnectOpts) 
             interactive_auth: opts.interactive_auth,
             allowed_tools: opts.allowed_tools.clone(),
         },
-        slot: RefCell::new(Slot::Available(Box::new(McpConnection { client }))),
+        slot: RefCell::new(slot),
         gate: RefCell::new(None),
     });
     CONNECTIONS.with(|connections| {
@@ -410,14 +527,50 @@ fn register_connection(client: McpClient, identity: String, opts: &ConnectOpts) 
     Value::string(&handle)
 }
 
+fn register_connection(client: McpClient, identity: String, opts: &ConnectOpts) -> Value {
+    register_slot(
+        Slot::Available(Box::new(McpConnection::live(client))),
+        identity,
+        opts,
+    )
+}
+
+/// Register an offline/deferred handle from a cassette `mcp-connect` hit.
+/// In strict `:replay` mode the slot is `ReplayOnly` (never opens a transport);
+/// in `:auto` mode it is `Deferred` so a later unrecorded operation can connect
+/// lazily, optionally invoking `bearer_resolver` to load/refresh credentials
+/// on demand.
+pub fn register_replayed_connection(
+    identity: String,
+    config_json: serde_json::Value,
+    opts: &ConnectOpts,
+    strict: bool,
+    browser_allowed: bool,
+    bearer_resolver: Option<DeferredBearerResolver>,
+) -> Value {
+    let slot = if strict {
+        Slot::ReplayOnly
+    } else {
+        Slot::Available(Box::new(McpConnection::Deferred(DeferredConnect {
+            config_json,
+            browser_allowed,
+            bearer_resolver,
+        })))
+    };
+    register_slot(slot, identity, opts)
+}
+
 // ── Connect: async core (no thread-local access; safe under either driver) ──
 
-/// Connect to a stdio MCP server (`:command` + optional `:args`/`:env`/`:cwd`)
-/// and run the handshake. Stdio servers never speak OAuth. No thread-local
-/// access — legal to drive via the sync `block_on` or `sema_io::io_block_on`.
-async fn connect_stdio_async(
-    config_json: &serde_json::Value,
-) -> Result<(McpClient, String), SemaError> {
+struct StdioConnectSpec {
+    command: String,
+    args: Vec<String>,
+    env: HashMap<String, String>,
+    cwd: Option<std::path::PathBuf>,
+    identity: String,
+}
+
+fn parse_stdio_spec(config_json: &serde_json::Value) -> Result<StdioConnectSpec, SemaError> {
     let command = config_json
         .get("command")
         .and_then(|value| value.as_str())
@@ -430,7 +583,7 @@ async fn connect_stdio_async(
         })?;
     // Every `:args` element must be a string — silently dropping a non-string
     // would launch the server with a different command line than the user wrote.
-    let args_vec: Vec<String> = match config_json.get("args") {
+    let args: Vec<String> = match config_json.get("args") {
         None => Vec::new(),
         Some(serde_json::Value::Array(values)) => {
             let mut out = Vec::with_capacity(values.len());
@@ -448,7 +601,7 @@ async fn connect_stdio_async(
             ));
         }
     };
-    let env_map = string_map_entry(config_json, "env");
+    let env = string_map_entry(config_json, "env");
     let cwd = config_json
         .get("cwd")
         .and_then(|value| value.as_str())
@@ -460,23 +613,59 @@ async fn connect_stdio_async(
     let identity = serde_json::json!({
         "t": "stdio",
         "command": command,
-        "args": args_vec,
+        "args": args,
         "cwd": cwd.as_ref().map(|p| p.display().to_string()),
     })
     .to_string();
-    let mut client = McpClient::connect(McpClientConfig {
+
+    Ok(StdioConnectSpec {
         command: command.to_string(),
-        args: args_vec,
-        env: (!env_map.is_empty()).then_some(env_map),
+        args,
+        env,
         cwd,
+        identity,
+    })
+}
+
+/// Validate a connect config map and compute its stable server identity before
+/// any cassette lookup or transport call. Credentials (`:headers` for HTTP,
+/// `:env` for stdio) are excluded so rotated or missing tokens match the same
+/// cassette key.
+fn extract_connect_identity(config_json: &serde_json::Value) -> Result<String, SemaError> {
+    if let Some(url) = config_json.get("url").and_then(|v| v.as_str()) {
+        if url.is_empty() {
+            return Err(SemaError::eval(
+                "mcp/connect: mcp/connect (http) requires a non-empty :url",
+            ));
+        }
+        return Ok(url.to_string());
+    }
+    Ok(parse_stdio_spec(config_json)?.identity)
+}
+
+/// Connect to a stdio MCP server (`:command` + optional `:args`/`:env`/`:cwd`)
+/// and run the handshake. Stdio servers never speak OAuth. No thread-local
+/// access — legal to drive via the sync `block_on` or `sema_io::io_block_on`.
+async fn connect_stdio_async(
+    config_json: &serde_json::Value,
+) -> Result<(McpClient, String, serde_json::Value), SemaError> {
+    let spec = parse_stdio_spec(config_json)?;
+    let mut client = McpClient::connect(McpClientConfig {
+        command: spec.command,
+        args: spec.args,
+        env: (!spec.env.is_empty()).then_some(spec.env),
+        cwd: spec.cwd,
     })
     .await
     .map_err(|err| SemaError::eval(format!("mcp/connect: {err}")))?;
-    if let Err(err) = client.initialize().await {
-        let _ = client.close().await;
-        return Err(SemaError::eval(format!("mcp/connect: {err}")));
-    }
-    Ok((client, identity))
+    let init_result = match client.initialize().await {
+        Ok(result) => result,
+        Err(err) => {
+            let _ = client.close().await;
+            return Err(SemaError::eval(format!("mcp/connect: {err}")));
+        }
+    };
+    Ok((client, spec.identity, init_result))
 }
 
 /// Connect to a remote Streamable-HTTP MCP server (`:url` + optional
@@ -494,7 +683,7 @@ async fn connect_http_async(
     config_json: &serde_json::Value,
     opts: &ConnectOpts,
     browser_authority: BrowserAuthority,
-) -> Result<(McpClient, String), ConnectOutcome> {
+) -> Result<(McpClient, String, serde_json::Value), ConnectOutcome> {
     let url = config_json
         .get("url")
         .and_then(|value| value.as_str())
@@ -516,53 +705,59 @@ async fn connect_http_async(
     .await
     .map_err(|err| ConnectOutcome::Sema(SemaError::eval(format!("mcp/connect: {err}"))))?;
 
-    if let Err(err) = client.initialize().await {
-        if let Some(challenge) = client.http_challenge() {
-            if !opts.interactive_auth {
-                // Non-interactive: report the auth requirement instead of
-                // chasing it — no discovery, no browser, no loopback bind.
-                let _ = client.close().await;
-                return Err(ConnectOutcome::NeedsAuth(url.to_string()));
-            }
-            // A `401` means the server requires OAuth; run the login flow, attach
-            // the token, and retry. Some authenticated servers (e.g. Asana) gate
-            // *all* requests behind auth and only reveal that they actually speak
-            // the legacy HTTP+SSE transport once authorized — so a `404`/`405` on
-            // the authenticated Streamable POST means "retry over legacy SSE with
-            // the token attached", not a hard failure.
-            let token = obtain_access_token_async(
-                url,
-                &challenge,
-                preconfigured_client_id.as_deref(),
-                browser_authority,
-            )
-            .await
-            .map_err(ConnectOutcome::Sema)?;
-            headers.insert("Authorization".to_string(), format!("Bearer {token}"));
-            client.set_bearer_token(&token);
-            if let Err(err2) = client.initialize().await {
-                let status = client.http_last_status();
-                let _ = client.close().await;
-                if matches!(status, Some(404) | Some(405)) {
-                    return connect_legacy_async(url, headers).await;
+    let init_result = match client.initialize().await {
+        Ok(result) => result,
+        Err(err) => {
+            if let Some(challenge) = client.http_challenge() {
+                if !opts.interactive_auth {
+                    // Non-interactive: report the auth requirement instead of
+                    // chasing it — no discovery, no browser, no loopback bind.
+                    let _ = client.close().await;
+                    return Err(ConnectOutcome::NeedsAuth(url.to_string()));
                 }
+                // A `401` means the server requires OAuth; run the login flow, attach
+                // the token, and retry. Some authenticated servers (e.g. Asana) gate
+                // *all* requests behind auth and only reveal that they actually speak
+                // the legacy HTTP+SSE transport once authorized — so a `404`/`405` on
+                // the authenticated Streamable POST means "retry over legacy SSE with
+                // the token attached", not a hard failure.
+                let token = obtain_access_token_async(
+                    url,
+                    &challenge,
+                    preconfigured_client_id.as_deref(),
+                    browser_authority,
+                )
+                .await
+                .map_err(ConnectOutcome::Sema)?;
+                headers.insert("Authorization".to_string(), format!("Bearer {token}"));
+                client.set_bearer_token(&token);
+                match client.initialize().await {
+                    Ok(result) => result,
+                    Err(err2) => {
+                        let status = client.http_last_status();
+                        let _ = client.close().await;
+                        if matches!(status, Some(404) | Some(405)) {
+                            return connect_legacy_async(url, headers).await;
+                        }
+                        return Err(ConnectOutcome::Sema(SemaError::eval(format!(
+                            "mcp/connect: handshake failed after authorization: {err2}"
+                        ))));
+                    }
+                }
+            } else if matches!(client.http_last_status(), Some(404) | Some(405)) {
+                // Unauthenticated server that only speaks the deprecated 2024-11-05
+                // HTTP+SSE transport (POST→4xx→GET-`endpoint`).
+                let _ = client.close().await;
+                return connect_legacy_async(url, headers).await;
+            } else {
+                let _ = client.close().await;
                 return Err(ConnectOutcome::Sema(SemaError::eval(format!(
-                    "mcp/connect: handshake failed after authorization: {err2}"
+                    "mcp/connect: {err}"
                 ))));
             }
-        } else if matches!(client.http_last_status(), Some(404) | Some(405)) {
-            // Unauthenticated server that only speaks the deprecated 2024-11-05
-            // HTTP+SSE transport (POST→4xx→GET-`endpoint`).
-            let _ = client.close().await;
-            return connect_legacy_async(url, headers).await;
-        } else {
-            let _ = client.close().await;
-            return Err(ConnectOutcome::Sema(SemaError::eval(format!(
-                "mcp/connect: {err}"
-            ))));
         }
-    }
-    Ok((client, url.to_string()))
+    };
+    Ok((client, url.to_string(), init_result))
 }
 
 /// Connect over the deprecated 2024-11-05 HTTP+SSE transport. `headers` carries
@@ -571,17 +766,17 @@ async fn connect_http_async(
 async fn connect_legacy_async(
     url: &str,
     headers: HashMap<String, String>,
-) -> Result<(McpClient, String), ConnectOutcome> {
+) -> Result<(McpClient, String, serde_json::Value), ConnectOutcome> {
     let mut legacy = McpClient::connect_legacy_sse(McpHttpConfig {
         url: url.to_string(),
         headers,
     })
     .await
     .map_err(|e| ConnectOutcome::Sema(SemaError::eval(format!("mcp/connect: {e}"))))?;
-    legacy.initialize().await.map_err(|e| {
+    let init_result = legacy.initialize().await.map_err(|e| {
         ConnectOutcome::Sema(SemaError::eval(format!("mcp/connect (legacy SSE): {e}")))
     })?;
-    Ok((legacy, url.to_string()))
+    Ok((legacy, url.to_string(), init_result))
 }
 
 /// Run (or reuse) the OAuth login for a remote server that answered `401`, and
@@ -647,7 +842,7 @@ async fn connect_dispatch_async(
     config_json: serde_json::Value,
     opts: ConnectOpts,
     browser_authority: BrowserAuthority,
-) -> Result<(McpClient, String), ConnectOutcome> {
+) -> Result<(McpClient, String, serde_json::Value), ConnectOutcome> {
     if config_json.get("url").and_then(|v| v.as_str()).is_some() {
         connect_http_async(&config_json, &opts, browser_authority).await
     } else {
@@ -754,10 +949,35 @@ enum ConnectOutcome {
     Sema(SemaError),
 }
 
-/// Gate on an explicit sandbox, dispatch on transport, and connect. Sync path
-/// only (drives [`connect_dispatch_async`] via the blocking [`block_on`]) —
-/// shared by `mcp/connect` and [`connect_from_config`] so transport behavior
-/// stays identical while their authority sources remain distinct.
+enum ConnectCassetteDecision {
+    Replay { identity: String, strict: bool },
+    Live(Option<McpCassetteRecorder>),
+}
+
+/// Validate `config_json`, derive its credential-free identity, and consult the
+/// active cassette for `mcp-connect`.
+fn decide_connect_cassette(
+    config_json: &serde_json::Value,
+) -> Result<ConnectCassetteDecision, SemaError> {
+    let identity = extract_connect_identity(config_json)?;
+    let key = connect_cassette_key(&identity);
+    match sema_core::mcp_cassette_decide(McpCassetteKind::Connect, &key) {
+        Some(McpCassetteDecision::Replay { strict, .. }) => {
+            Ok(ConnectCassetteDecision::Replay { identity, strict })
+        }
+        Some(McpCassetteDecision::Miss) => Err(connect_replay_miss_error()),
+        Some(McpCassetteDecision::Record(recorder)) => {
+            Ok(ConnectCassetteDecision::Live(Some(recorder)))
+        }
+        None => Ok(ConnectCassetteDecision::Live(None)),
+    }
+}
+
+/// Gate on an explicit sandbox, consult any active cassette, dispatch on
+/// transport, and connect. Sync path only (drives [`connect_dispatch_async`]
+/// via the blocking [`block_on`]) — shared by `mcp/connect` and
+/// [`connect_from_config`] so transport behavior stays identical while their
+/// authority sources remain distinct.
 fn connect_with_opts(
     sandbox: &Sandbox,
     config_json: &serde_json::Value,
@@ -765,11 +985,28 @@ fn connect_with_opts(
     browser_authority: BrowserAuthority,
 ) -> Result<Value, ConnectOutcome> {
     gate(sandbox, connect_capability(config_json)).map_err(ConnectOutcome::Sema)?;
-    let (client, identity) = block_on(connect_dispatch_async(
+    let cassette_recorder =
+        match decide_connect_cassette(config_json).map_err(ConnectOutcome::Sema)? {
+            ConnectCassetteDecision::Replay { identity, strict } => {
+                return Ok(register_replayed_connection(
+                    identity,
+                    config_json.clone(),
+                    opts,
+                    strict,
+                    sandbox_allows_browser(sandbox),
+                    None,
+                ));
+            }
+            ConnectCassetteDecision::Live(recorder) => recorder,
+        };
+    let (client, identity, init_result) = block_on(connect_dispatch_async(
         config_json.clone(),
         opts.clone(),
         browser_authority,
     ))?;
+    if let Some(recorder) = cassette_recorder {
+        recorder.record(&init_result);
+    }
     Ok(register_connection(client, identity, opts))
 }
 
@@ -815,6 +1052,83 @@ pub fn connect_from_config(config: &Value, opts: ConnectOpts) -> Result<Value, C
 pub struct ConnectedClient {
     client: McpClient,
     identity: String,
+    init_result: serde_json::Value,
+}
+
+impl ConnectedClient {
+    /// The JSON `initialize` result returned by the server, used to record an
+    /// `mcp-connect` cassette entry on the VM thread.
+    pub fn init_result(&self) -> &serde_json::Value {
+        &self.init_result
+    }
+}
+
+/// VM-thread cassette decision for a workflow `:mcp` server connection.
+pub enum WorkflowConnectCassettePlan {
+    /// Recorded `mcp-connect` hit: register an offline/deferred handle on the
+    /// VM thread without touching OAuth stores or opening a connection.
+    Replay {
+        identity: String,
+        config_json: serde_json::Value,
+        strict: bool,
+    },
+    /// Capability denial, invalid config, or `:replay` miss: fail without
+    /// touching OAuth or the network.
+    Failed(String),
+    /// Proceed with normal auth + live connect; if `Some`, record the server's
+    /// `initialize` result on the VM thread once connected.
+    Live(Option<McpCassetteRecorder>),
+}
+
+/// Plan cassette handling for one workflow `:mcp` server on the VM thread
+/// before any OAuth store lookup or background worker offload. When no cassette
+/// is active this returns [`WorkflowConnectCassettePlan::Live(None)`] without
+/// altering the existing auth/capability ordering.
+pub fn plan_connect_cassette(
+    config: &Value,
+    network_allowed: bool,
+    process_allowed: bool,
+) -> WorkflowConnectCassettePlan {
+    let config_json = match value_to_config_json(config) {
+        Ok(json) => json,
+        Err(error) => {
+            return WorkflowConnectCassettePlan::Failed(connect_outcome_to_error_string(
+                ConnectOutcome::Sema(error),
+            ));
+        }
+    };
+    let identity = match extract_connect_identity(&config_json) {
+        Ok(id) => id,
+        Err(_) => return WorkflowConnectCassettePlan::Live(None),
+    };
+    let key = connect_cassette_key(&identity);
+    let decision = sema_core::mcp_cassette_decide(McpCassetteKind::Connect, &key);
+    let Some(decision) = decision else {
+        return WorkflowConnectCassettePlan::Live(None);
+    };
+    let cap = connect_capability(&config_json);
+    let allowed = match cap {
+        Caps::NETWORK => network_allowed,
+        Caps::PROCESS => process_allowed,
+        _ => true,
+    };
+    if !allowed {
+        return WorkflowConnectCassettePlan::Failed(format!(
+            "mcp/connect: permission denied for {}",
+            cap.name()
+        ));
+    }
+    match decision {
+        McpCassetteDecision::Replay { strict, .. } => WorkflowConnectCassettePlan::Replay {
+            identity,
+            config_json,
+            strict,
+        },
+        McpCassetteDecision::Miss => WorkflowConnectCassettePlan::Failed(
+            connect_outcome_to_error_string(ConnectOutcome::Sema(connect_replay_miss_error())),
+        ),
+        McpCassetteDecision::Record(recorder) => WorkflowConnectCassettePlan::Live(Some(recorder)),
+    }
 }
 
 /// Connect to an MCP server from a config value on the CURRENT thread — a plain
@@ -841,7 +1155,11 @@ pub async fn connect_send(
     )
     .await
     {
-        Ok((client, identity)) => Ok(ConnectedClient { client, identity }),
+        Ok((client, identity, init_result)) => Ok(ConnectedClient {
+            client,
+            identity,
+            init_result,
+        }),
         Err(outcome) => Err(connect_outcome_to_failure(outcome)),
     }
 }
@@ -874,12 +1192,30 @@ pub fn host_capability_allowed(cap: Caps) -> bool {
 fn connect_outcome_to_failure(outcome: ConnectOutcome) -> ConnectFailure {
     match outcome {
         ConnectOutcome::NeedsAuth(url) => ConnectFailure::NeedsAuth { url },
+        ConnectOutcome::Sema(err) => ConnectFailure::Failed(format_sema_error_with_hint(&err)),
+    }
+}
+
+fn format_sema_error_with_hint(err: &SemaError) -> String {
+    let mut message = err.to_string();
+    if let Some(hint) = err.hint() {
+        message.push_str(&format!(" (hint: {hint})"));
+    }
+    message
+}
+
+fn connect_outcome_to_error_string(outcome: ConnectOutcome) -> String {
+    match outcome {
+        ConnectOutcome::NeedsAuth(url) => format!(
+            "server at {url} requires authorization; re-record the tape with SEMA_LLM_CASSETTE_MODE=record"
+        ),
         ConnectOutcome::Sema(err) => {
-            let mut message = err.to_string();
-            if let Some(hint) = err.hint() {
+            let hint = err.hint().map(str::to_string);
+            let mut message = connect_error_message(err);
+            if let Some(hint) = hint {
                 message.push_str(&format!(" (hint: {hint})"));
             }
-            ConnectFailure::Failed(message)
+            message
         }
     }
 }
@@ -948,6 +1284,7 @@ enum ConnectPayloadResult {
     Connected {
         client: Box<McpClient>,
         identity: String,
+        init_result: serde_json::Value,
     },
     NeedsAuth(String),
     Failed(ConnectErrorPayload),
@@ -1113,10 +1450,12 @@ const MCP_CONNECT_COMPLETION_KIND: u64 = 0x6d63_7032; // "mcp2"
 
 struct McpConnectDecoder {
     opts: ConnectOpts,
+    cassette_recorder: Option<McpCassetteRecorder>,
 }
 
 impl Trace for McpConnectDecoder {
     fn trace(&self, _sink: &mut dyn FnMut(GcEdge<'_>)) -> bool {
+        // `cassette_recorder` retains only host JSON tape state (no `Value`/`Env`).
         true
     }
 }
@@ -1127,14 +1466,25 @@ impl CompletionDecoder for McpConnectDecoder {
         _context: &mut NativeCallContext<'_>,
         result: Result<SendPayload, ExternalFailure>,
     ) -> DecodedCompletion {
+        let McpConnectDecoder {
+            opts,
+            cassette_recorder,
+        } = *self;
         let payload = result
             .map_err(|failure| SemaError::eval(format!("mcp/connect: {}", failure.message())))?;
         let McpConnectPayload(result) =
             downcast_send_payload::<McpConnectPayload>(payload, "mcp/connect")
                 .map_err(|failure| SemaError::eval(failure.message()))?;
         match result {
-            ConnectPayloadResult::Connected { client, identity } => {
-                Ok(register_connection(*client, identity, &self.opts))
+            ConnectPayloadResult::Connected {
+                client,
+                identity,
+                init_result,
+            } => {
+                if let Some(recorder) = cassette_recorder {
+                    recorder.record(&init_result);
+                }
+                Ok(register_connection(*client, identity, &opts))
             }
             ConnectPayloadResult::NeedsAuth(url) => Err(connect_outcome_to_sema_error(
                 ConnectOutcome::NeedsAuth(url),
@@ -1149,10 +1499,14 @@ fn connect_runtime_outcome(
     config_json: serde_json::Value,
     opts: ConnectOpts,
     browser_allowed: bool,
+    cassette_recorder: Option<McpCassetteRecorder>,
 ) -> NativeResult {
     let kind = CompletionKind::try_from_raw(MCP_CONNECT_COMPLETION_KIND)
         .expect("mcp/connect completion kind is nonzero");
-    let decoder = Box::new(McpConnectDecoder { opts: opts.clone() });
+    let decoder = Box::new(McpConnectDecoder {
+        opts: opts.clone(),
+        cassette_recorder,
+    });
     let (cancel_tx, cancel_rx) = mcp_cancel_channel();
     let resource = InterruptibleResource::new(
         "mcp/connect",
@@ -1171,9 +1525,10 @@ fn connect_runtime_outcome(
                         opts,
                         BrowserAuthority::from_allowed(browser_allowed),
                     ) => match outcome {
-                        Ok((client, identity)) => ConnectPayloadResult::Connected {
+                        Ok((client, identity, init_result)) => ConnectPayloadResult::Connected {
                             client: Box::new(client),
                             identity,
+                            init_result,
                         },
                         Err(ConnectOutcome::NeedsAuth(url)) => {
                             ConnectPayloadResult::NeedsAuth(url)
@@ -1202,7 +1557,22 @@ fn connect_builtin(sandbox: &Sandbox, args: &[Value]) -> NativeResult {
     };
     if in_runtime_quantum() {
         gate(sandbox, connect_capability(&config_json))?;
-        return connect_runtime_outcome(config_json, opts, sandbox_allows_browser(sandbox));
+        let browser_allowed = sandbox_allows_browser(sandbox);
+        return match decide_connect_cassette(&config_json)? {
+            ConnectCassetteDecision::Replay { identity, strict } => {
+                Ok(NativeOutcome::Return(register_replayed_connection(
+                    identity,
+                    config_json,
+                    &opts,
+                    strict,
+                    browser_allowed,
+                    None,
+                )))
+            }
+            ConnectCassetteDecision::Live(cassette_recorder) => {
+                connect_runtime_outcome(config_json, opts, browser_allowed, cassette_recorder)
+            }
+        };
     }
     connect_with_opts(
         sandbox,
@@ -1242,6 +1612,24 @@ fn remove_connection_entry(handle: &str, entry: &Rc<ConnEntry>) {
             connections.remove(handle);
         }
     });
+}
+
+/// Cassette key for one MCP `initialize` handshake: a hash of the server identity.
+fn connect_cassette_key(identity: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"mcp-connect\0");
+    hasher.update(identity.as_bytes());
+    format!("mcp-connect-{:x}", hasher.finalize())
+}
+
+/// Cassette key for one MCP `tools/list` query: a hash of the server identity.
+fn tools_cassette_key(identity: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"mcp-tools\0");
+    hasher.update(identity.as_bytes());
+    format!("mcp-tools-{:x}", hasher.finalize())
 }
 
 /// Cassette key for one MCP `tools/call`: a hash of the server identity + tool +
@@ -1291,6 +1679,23 @@ fn check_tool_allowed(
         "mcp/call: tool `{tool_name}` is not declared in this connection's :tools manifest [{manifest}]"
     ))
     .with_hint("declared in the workflow's :mcp :tools manifest; add it there to allow it"))
+}
+
+fn connect_replay_miss_error() -> SemaError {
+    SemaError::eval("mcp/connect: no cassette recording for this connection (replay miss)")
+        .with_hint(
+            "re-record the tape with SEMA_LLM_CASSETTE_MODE=record (or :auto), or the server \
+             URL/command drifted from what was recorded",
+        )
+}
+
+fn tools_replay_miss_error(label: &str) -> SemaError {
+    SemaError::eval(format!(
+        "{label}: no cassette recording for this server's tool list (replay miss)"
+    ))
+    .with_hint(
+        "re-record the tape with SEMA_LLM_CASSETTE_MODE=record (or :auto) to capture tools/list",
+    )
 }
 
 fn replay_miss_error() -> SemaError {
@@ -1429,20 +1834,17 @@ async fn call_tool_async(
     interactive_auth: bool,
     browser_authority: BrowserAuthority,
 ) -> Result<serde_json::Value, String> {
-    let err = match conn
-        .client
-        .call_tool(tool_name, arguments_json.clone())
-        .await
-    {
+    let client = conn.ensure_live(interactive_auth).await?;
+    let err = match client.call_tool(tool_name, arguments_json.clone()).await {
         Ok(value) => return Ok(value),
         Err(err) => err,
     };
 
     // A mid-session `401` (token expired) or `403 insufficient_scope` (needs
     // step-up) on a remote HTTP server means "re-authorize and retry once".
-    let status = conn.client.http_last_status();
-    let challenge = conn.client.http_challenge();
-    let url = conn.client.http_url();
+    let status = client.http_last_status();
+    let challenge = client.http_challenge();
+    let url = client.http_url();
     if !matches!(status, Some(401) | Some(403)) {
         return Err(err);
     }
@@ -1465,16 +1867,22 @@ async fn call_tool_async(
     };
 
     // Streamable HTTP swaps the header; legacy SSE reconnects its stream.
-    conn.client.reauthorize_bearer(&token).await?;
-    conn.client.call_tool(tool_name, arguments_json).await
+    client.reauthorize_bearer(&token).await?;
+    client.call_tool(tool_name, arguments_json).await
 }
 
-async fn list_tools_async(conn: &mut McpConnection) -> Result<Vec<Tool>, String> {
-    conn.client.list_tools().await
+async fn list_tools_async(
+    conn: &mut McpConnection,
+    interactive_auth: bool,
+) -> Result<Vec<Tool>, String> {
+    conn.ensure_live(interactive_auth).await?.list_tools().await
 }
 
 async fn close_async(conn: &mut McpConnection) -> Result<(), String> {
-    conn.client.close().await
+    match conn {
+        McpConnection::Live(client) => client.close().await,
+        McpConnection::Deferred(_) => Ok(()),
+    }
 }
 
 // ── Checkout + offload machinery shared by `mcp/call`, `mcp/tools`, `mcp/close` ──
@@ -1503,19 +1911,23 @@ fn call_tool(
     materialize: impl FnOnce(serde_json::Value) -> Result<Value, String> + 'static,
 ) -> NativeResult {
     let entry = lookup_entry(handle)?;
+    check_not_tombstoned(&entry)?;
     check_tool_allowed(&entry.meta.allowed_tools, tool_name)?;
     let key = cassette_key(&entry.meta.identity, tool_name, &arguments_json);
 
-    let cassette_recorder = match sema_core::mcp_cassette_decide(&key) {
-        Some(sema_core::McpCassetteDecision::Replay(recorded)) => {
+    let cassette_recorder = match sema_core::mcp_cassette_decide(McpCassetteKind::Call, &key) {
+        Some(McpCassetteDecision::Replay {
+            value: recorded, ..
+        }) => {
             return materialize(recorded)
                 .map(NativeOutcome::Return)
                 .map_err(|e| SemaError::eval(format!("mcp/call: {e}")));
         }
-        Some(sema_core::McpCassetteDecision::Miss) => return Err(replay_miss_error()),
-        Some(sema_core::McpCassetteDecision::Record(recorder)) => Some(recorder),
+        Some(McpCassetteDecision::Miss) => return Err(replay_miss_error()),
+        Some(McpCassetteDecision::Record(recorder)) => Some(recorder),
         None => None,
     };
+    check_not_replay_only(&entry, "mcp/call")?;
 
     // A runtime quantum routes the blocking JSON-RPC round trip through the
     // thread-pool executor as an external wait (the same
@@ -1536,7 +1948,8 @@ fn call_tool(
         );
     }
 
-    let mut conn = try_checkout(&entry)?.ok_or_else(|| busy_sync_error(handle, "mcp/call"))?;
+    let mut conn =
+        try_checkout(&entry, "mcp/call")?.ok_or_else(|| busy_sync_error(handle, "mcp/call"))?;
     let result = block_on(call_tool_async(
         &mut conn,
         tool_name,
@@ -1919,7 +2332,7 @@ impl NativeContinuation for McpAcquireCont {
             // Slot granted: we now own `gate`.
             ResumeInput::Runtime(RuntimeResponse::Value(_)) => {
                 let McpGatedState { entry, action } = state;
-                match try_checkout(&entry) {
+                match try_checkout(&entry, label) {
                     Ok(Some(conn)) => {
                         let prepared = action.prepare(entry, conn, Rc::clone(&lifecycle));
                         Ok(NativeOutcome::Suspend(NativeSuspend {
@@ -2133,6 +2546,7 @@ struct McpConnectionOperationPayload {
 enum McpConnectionFinish {
     Tools {
         label: &'static str,
+        cassette_recorder: Option<McpCassetteRecorder>,
         materialize: ToolsMaterialize,
     },
     Close {
@@ -2221,7 +2635,11 @@ impl CompletionDecoder for McpConnectionDecoder {
 
         match (finish, result) {
             (
-                McpConnectionFinish::Tools { label, materialize },
+                McpConnectionFinish::Tools {
+                    label,
+                    cassette_recorder,
+                    materialize,
+                },
                 McpConnectionOperationResult::Tools(result),
             ) => {
                 match conn {
@@ -2233,6 +2651,11 @@ impl CompletionDecoder for McpConnectionDecoder {
                     }
                 }
                 let tools = result.map_err(|error| SemaError::eval(format!("{label}: {error}")))?;
+                if let Some(recorder) = cassette_recorder {
+                    if let Ok(encoded) = serde_json::to_value(&tools) {
+                        recorder.record(&encoded);
+                    }
+                }
                 Ok(materialize(tools, &entry.meta))
             }
             (
@@ -2295,6 +2718,7 @@ impl McpGatedAction for McpConnectionAction {
             lifecycle: Rc::clone(&lifecycle),
         });
         let (cancel_tx, cancel_rx) = mcp_cancel_channel();
+        let interactive_auth = entry.meta.interactive_auth;
         let resource = InterruptibleResource::new(
             label,
             Box::new(McpConnectionCancelHook {
@@ -2315,7 +2739,7 @@ impl McpGatedAction for McpConnectionAction {
                         let completed = tokio::select! {
                             biased;
                             _ = cancel_rx => None,
-                            result = list_tools_async(&mut conn) => Some(result),
+                            result = list_tools_async(&mut conn, interactive_auth) => Some(result),
                         };
                         let conn = conn_unless_cancelled(conn, completed.is_none());
                         let result = completed.unwrap_or_else(|| Err("cancelled".to_string()));
@@ -2515,20 +2939,42 @@ fn fetch_tools(
     on_ready: impl FnOnce(Vec<Tool>, &ConnMeta) -> Value + 'static,
 ) -> NativeResult {
     let entry = lookup_entry(handle)?;
+    check_not_tombstoned(&entry)?;
+    let key = tools_cassette_key(&entry.meta.identity);
+    let cassette_recorder = match sema_core::mcp_cassette_decide(McpCassetteKind::Tools, &key) {
+        Some(McpCassetteDecision::Replay { value, .. }) => {
+            let tools: Vec<Tool> = serde_json::from_value(value).map_err(|err| {
+                SemaError::eval(format!(
+                    "{label}: invalid recorded tools/list cassette entry: {err}"
+                ))
+            })?;
+            return Ok(NativeOutcome::Return(on_ready(tools, &entry.meta)));
+        }
+        Some(McpCassetteDecision::Miss) => return Err(tools_replay_miss_error(label)),
+        Some(McpCassetteDecision::Record(recorder)) => Some(recorder),
+        None => None,
+    };
+    check_not_replay_only(&entry, label)?;
     if in_runtime_quantum() {
         return mcp_connection_runtime_outcome(
             entry,
             McpConnectionOperation::ListTools,
             McpConnectionFinish::Tools {
                 label,
+                cassette_recorder,
                 materialize: Box::new(on_ready),
             },
         );
     }
-    let mut conn = try_checkout(&entry)?.ok_or_else(|| busy_sync_error(handle, label))?;
-    let result = block_on(list_tools_async(&mut conn));
+    let mut conn = try_checkout(&entry, label)?.ok_or_else(|| busy_sync_error(handle, label))?;
+    let result = block_on(list_tools_async(&mut conn, entry.meta.interactive_auth));
     checkin(&entry, conn);
     let tools = result.map_err(|err| SemaError::eval(format!("{label}: {err}")))?;
+    if let Some(recorder) = cassette_recorder {
+        if let Ok(encoded) = serde_json::to_value(&tools) {
+            recorder.record(&encoded);
+        }
+    }
     Ok(NativeOutcome::Return(on_ready(tools, &entry.meta)))
 }
 
@@ -2623,7 +3069,8 @@ fn foreign_runtime_close(
     entry: Rc<ConnEntry>,
     gate: ResourceGateHandle,
 ) -> NativeResult {
-    let conn = try_checkout(&entry)?.ok_or_else(|| busy_sync_error(handle, "mcp/close"))?;
+    let conn =
+        try_checkout(&entry, "mcp/close")?.ok_or_else(|| busy_sync_error(handle, "mcp/close"))?;
     if let Err(error) = close_gate_through_owner(&gate) {
         checkin(&entry, conn);
         return Err(error);
@@ -2675,7 +3122,12 @@ pub fn close_handle(handle: &Value) {
     let Some(entry) = entry else {
         return;
     };
-    let mut conn = match try_checkout(&entry) {
+    if slot_has_no_live_transport(&entry) && entry.gate.borrow().is_none() {
+        tombstone_slot(&entry, "connection closed");
+        remove_connection_entry(handle_str, &entry);
+        return;
+    }
+    let mut conn = match try_checkout(&entry, "mcp/close") {
         Ok(Some(conn)) => Some(conn),
         Ok(None) => return,
         Err(_) => None,
@@ -2691,9 +3143,12 @@ pub fn close_handle(handle: &Value) {
         }
         clear_entry_gate(&entry, gate.id());
     }
+    tombstone_slot(&entry, "connection closed");
     remove_connection_entry(handle_str, &entry);
     if let Some(conn) = conn {
-        close_conn_best_effort(conn);
+        if !conn.is_deferred() {
+            close_conn_best_effort(conn);
+        }
     }
 }
 
@@ -2730,6 +3185,21 @@ fn close_connection(args: &[Value]) -> NativeResult {
     check_arity!(args, "mcp/close", 1);
     let handle = require_handle(args, "mcp/close")?;
     let entry = lookup_entry(handle)?;
+    if is_replay_only_slot(&entry) {
+        let gate = entry.gate.borrow().clone();
+        if let Some(gate) = gate.as_ref() {
+            close_gate_through_owner(gate)?;
+            clear_entry_gate(&entry, gate.id());
+        }
+        tombstone_slot(&entry, "connection closed");
+        remove_connection_entry(handle, &entry);
+        return Ok(NativeOutcome::Return(Value::nil()));
+    }
+    if slot_has_no_live_transport(&entry) && entry.gate.borrow().is_none() {
+        tombstone_slot(&entry, "connection closed");
+        remove_connection_entry(handle, &entry);
+        return Ok(NativeOutcome::Return(Value::nil()));
+    }
     if in_runtime_quantum() {
         let gate = entry.gate.borrow().clone();
         if let Some(gate) = gate {
@@ -2745,7 +3215,8 @@ fn close_connection(args: &[Value]) -> NativeResult {
             },
         );
     }
-    let mut conn = try_checkout(&entry)?.ok_or_else(|| busy_sync_error(handle, "mcp/close"))?;
+    let mut conn =
+        try_checkout(&entry, "mcp/close")?.ok_or_else(|| busy_sync_error(handle, "mcp/close"))?;
     let gate = entry.gate.borrow().clone();
     if let Some(gate) = gate.as_ref() {
         if let Err(error) = close_gate_through_owner(gate) {
@@ -2754,6 +3225,7 @@ fn close_connection(args: &[Value]) -> NativeResult {
         }
         clear_entry_gate(&entry, gate.id());
     }
+    tombstone_slot(&entry, "connection closed");
     remove_connection_entry(handle, &entry);
     let result = block_on(close_async(&mut conn));
     result.map_err(|err| SemaError::eval(format!("mcp/close: {err}")))?;
@@ -2955,15 +3427,33 @@ mod tests {
             gate: RefCell::new(None),
         });
         // Busy: nothing to check out yet.
-        assert!(matches!(try_checkout(&entry), Ok(None)));
+        assert!(matches!(try_checkout(&entry, "mcp/call"), Ok(None)));
         // Tombstoned: errors, names the reason.
         tombstone_slot(&entry, "cancelled mid-call");
-        let err = match try_checkout(&entry) {
+        let err = match try_checkout(&entry, "mcp/call") {
             Err(e) => e,
             Ok(_) => panic!("tombstoned slot must error"),
         };
         assert!(err.to_string().contains("connection lost"));
         assert!(err.to_string().contains("cancelled mid-call"));
+    }
+
+    #[test]
+    fn checkout_replay_only_errors_cleanly() {
+        let entry = Rc::new(ConnEntry {
+            meta: ConnMeta {
+                identity: "test".to_string(),
+                interactive_auth: false,
+                allowed_tools: None,
+            },
+            slot: RefCell::new(Slot::ReplayOnly),
+            gate: RefCell::new(None),
+        });
+        let err = match try_checkout(&entry, "mcp/call") {
+            Err(e) => e,
+            Ok(_) => panic!("replay-only slot must refuse live checkout"),
+        };
+        assert!(err.to_string().contains(":replay mode"), "{err}");
     }
 
     fn test_call_context(eval_context: &sema_core::EvalContext) -> NativeCallContext<'_> {
@@ -2991,6 +3481,7 @@ mod tests {
     fn tools_finish() -> McpConnectionFinish {
         McpConnectionFinish::Tools {
             label: "mcp/tools",
+            cassette_recorder: None,
             materialize: Box::new(|tools, meta| tools_to_value(tools, &meta.allowed_tools)),
         }
     }

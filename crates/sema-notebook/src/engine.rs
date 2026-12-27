@@ -219,12 +219,20 @@ pub struct UndoInfo {
 
 pub use sema_eval::CancelToken;
 
+/// Factory used by [`Engine`] to construct its initial interpreter and to
+/// rebuild it on [`Engine::reset`]. Embedders such as the `sema` CLI supply a
+/// factory that registers MCP client builtins and workflow resolvers on top of
+/// `sema_eval::Interpreter::new()`.
+pub type InterpreterFactory = Arc<dyn Fn() -> Interpreter + Send + Sync>;
+
 /// The notebook evaluation engine. Wraps an `Interpreter` and a `Notebook`.
 pub struct Engine {
     /// The Sema interpreter with persistent environment.
     pub interpreter: Interpreter,
     /// The notebook being worked on.
     pub notebook: Notebook,
+    /// Optional host interpreter factory reused across [`Engine::reset`].
+    interpreter_factory: Option<InterpreterFactory>,
     /// Snapshot from before the last cell eval (for single-step undo).
     snapshot: Option<EnvSnapshot>,
     /// Capturing roots submitted for notebook cells. A detached task retains
@@ -246,11 +254,27 @@ impl Engine {
         Self::from_interpreter(notebook, Interpreter::new())
     }
 
+    /// Create a new engine using a host-supplied interpreter factory, which is
+    /// also reused whenever [`Engine::reset`] rebuilds the kernel.
+    pub fn with_factory(notebook: Notebook, factory: InterpreterFactory) -> Self {
+        let interpreter = factory();
+        Self {
+            interpreter,
+            notebook,
+            interpreter_factory: Some(factory),
+            snapshot: None,
+            output_roots: BTreeMap::new(),
+            cell_timeout: resolve_cell_timeout(),
+            running_root: Arc::new(Mutex::new(None)),
+        }
+    }
+
     /// Use a host-configured interpreter without resetting shared provider state.
     pub fn from_interpreter(notebook: Notebook, interpreter: Interpreter) -> Self {
         Self {
             interpreter,
             notebook,
+            interpreter_factory: None,
             snapshot: None,
             output_roots: BTreeMap::new(),
             cell_timeout: resolve_cell_timeout(),
@@ -646,7 +670,10 @@ impl Engine {
         // (correctly) keep the dying env graph alive through the teardown
         // collection run by `Interpreter::drop`.
         self.snapshot = None;
-        self.interpreter = Interpreter::new();
+        self.interpreter = match &self.interpreter_factory {
+            Some(factory) => factory(),
+            None => Interpreter::new(),
+        };
         // Mop-up pass for anything the teardown collection could not prove
         // dead at drop time (candidates stay registered, so late-released
         // cycles are still discoverable). Pins: the fresh kernel's namespace.

@@ -5,7 +5,7 @@ params: [{ name: conv, type: conversation }, { name: message, type: string }, { 
 returns: "conversation"
 ---
 
-Send a user message to the conversation's model and return a **new** conversation with both the user message and the assistant's reply appended. This is the one conversation op that calls the LLM (and so costs tokens). The optional opts map accepts `:temperature`, `:max-tokens`, and `:system`.
+Send a user message to the conversation's model and return a **new** conversation with both the user message and the assistant's reply appended. This is the one conversation op that calls the LLM (and so costs tokens). The optional opts map accepts `:temperature`, `:max-tokens`, `:system`, `:reasoning-effort`, `:num-ctx`, `:keep-alive` (Ollama), and `:prompt-cache` (defaults to enabled for conversation turns; pass `#f`/`:none` to disable or `{:ttl "1h"}`).
 
 Because it returns a new value (the original is untouched), you must capture the result to keep the thread going — chain multi-turn dialogues with `let*` or a `->`/pipeline, then read the answer with `conversation/last-reply`.
 

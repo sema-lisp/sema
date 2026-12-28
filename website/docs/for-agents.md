@@ -288,10 +288,10 @@ subjects, and handler. Tool and agent definitions are inspectable with
 `tool/*`, `agent/*`, `tool?`, and `agent?` functions.
 
 The two-argument `agent/run` returns the final string. Passing a third options
-map returns a result map containing `:response`, `:messages`, `:session`, and
-`:usage`. Tool exceptions and schema errors are returned to the model so it can
-correct the call; the loop is still bounded by `:max-turns` and the consecutive
-tool-error limit.
+map returns a result map containing `:response`, `:stop-reason`, `:compactions`,
+`:messages`, `:session`, and `:usage`. Tool exceptions and schema errors are
+returned to the model so it can correct the call; the loop is still bounded by
+`:max-turns` and the consecutive tool-error limit.
 
 ## Scoped controls and reproducible runs
 

@@ -2550,7 +2550,7 @@
     {
       "name": "conversation/say",
       "module": "conversation",
-      "summary": "Send a user message to the conversation's model and return a **new** conversation with both the user message and the assistant's reply appended. This is the one conversation op that calls the LLM (and so costs tokens). The optional opts map accepts `:temperature`, `:max-tokens`, and `:system`.",
+      "summary": "Send a user message to the conversation's model and return a **new** conversation with both the user message and the assistant's reply appended. This is the one conversation op that calls the LLM (and so costs tokens). The optional opts map accepts `:temperature`, `:max-tokens`, `:system`, `:reasoning-effort`, `:num-ctx`, `:keep-alive` (Ollama), and `:prompt-cache` (defaults to enabled for conversation turns; pass `#f`/`:none` to disable or `{:ttl \"1h\"}`).",
       "params": [
         {
           "name": "conv",
@@ -2569,7 +2569,7 @@
       "examples": [
         ";; Single turn:\n(conversation/say conv \"What's the capital of France?\" {:temperature 0.2})\n\n;; Multi-turn — thread the returned conversation through each call:\n(let* ((c1 (conversation/say conv \"Name a primary color.\"))\n       (c2 (conversation/say c1 \"Now name another.\")))\n  (conversation/last-reply c2))"
       ],
-      "body": "Send a user message to the conversation's model and return a **new** conversation with both the user message and the assistant's reply appended. This is the one conversation op that calls the LLM (and so costs tokens). The optional opts map accepts `:temperature`, `:max-tokens`, and `:system`.\n\nBecause it returns a new value (the original is untouched), you must capture the result to keep the thread going — chain multi-turn dialogues with `let*` or a `->`/pipeline, then read the answer with `conversation/last-reply`.\n\n```sema\n;; Single turn:\n(conversation/say conv \"What's the capital of France?\" {:temperature 0.2})\n\n;; Multi-turn — thread the returned conversation through each call:\n(let* ((c1 (conversation/say conv \"Name a primary color.\"))\n       (c2 (conversation/say c1 \"Now name another.\")))\n  (conversation/last-reply c2))\n```\n\nSee also: `conversation/say-as` for a one-off system prompt, `conversation/add-message` to append a turn **without** calling the model."
+      "body": "Send a user message to the conversation's model and return a **new** conversation with both the user message and the assistant's reply appended. This is the one conversation op that calls the LLM (and so costs tokens). The optional opts map accepts `:temperature`, `:max-tokens`, `:system`, `:reasoning-effort`, `:num-ctx`, `:keep-alive` (Ollama), and `:prompt-cache` (defaults to enabled for conversation turns; pass `#f`/`:none` to disable or `{:ttl \"1h\"}`).\n\nBecause it returns a new value (the original is untouched), you must capture the result to keep the thread going — chain multi-turn dialogues with `let*` or a `->`/pipeline, then read the answer with `conversation/last-reply`.\n\n```sema\n;; Single turn:\n(conversation/say conv \"What's the capital of France?\" {:temperature 0.2})\n\n;; Multi-turn — thread the returned conversation through each call:\n(let* ((c1 (conversation/say conv \"Name a primary color.\"))\n       (c2 (conversation/say c1 \"Now name another.\")))\n  (conversation/last-reply c2))\n```\n\nSee also: `conversation/say-as` for a one-off system prompt, `conversation/add-message` to append a turn **without** calling the model."
     },
     {
       "name": "conversation/say-as",
@@ -7569,7 +7569,7 @@
     {
       "name": "llm/chat",
       "module": "llm",
-      "summary": "Run a multi-message chat against the default provider and return the assistant's text reply. The first argument is a sequence of messages (build them with `(message :role \"...\")`). The optional opts map accepts `:model`, `:max-tokens`, `:temperature`, `:system`, `:tools`, `:tool-mode` (`:auto` or `:none`), and `:max-tool-rounds` (default 10).",
+      "summary": "Run a multi-message chat against the default provider and return the assistant's text reply. The first argument is a sequence of messages (build them with `(message :role \"...\")`). The optional opts map accepts `:model`, `:max-tokens` (omit to use the model's output limit), `:temperature`, `:system`, `:reasoning-effort`, `:timeout`, `:tools`, `:tool-mode` (`:auto` or `:none`), `:max-tool-rounds` (default 10), `:num-ctx`, `:keep-alive` (Ollama), and `:prompt-cache` (defaults to enabled when `:tools` are passed; off otherwise).",
       "params": [
         {
           "name": "messages"
@@ -7588,7 +7588,7 @@
       "examples": [
         ";; Plain multi-turn: include the running history yourself.\n(llm/chat (list (message :user \"Capital of France?\")\n                (message :assistant \"Paris.\")\n                (message :user \"And its population?\"))\n          {:model \"gpt-4o-mini\"})\n\n;; Agentic: define a tool, the model can call it; runtime loops to a final answer.\n(deftool get-weather\n  \"Look up the weather for a city\"\n  {:city {:type :string :description \"City name\"}}\n  (lambda (city) (string-append \"Sunny in \" city)))\n\n(llm/chat (list (message :user \"What's the weather in Oslo?\"))\n          {:tools (list get-weather)})"
       ],
-      "body": "Run a multi-message chat against the default provider and return the assistant's text reply. The first argument is a sequence of messages (build them with `(message :role \"...\")`). The optional opts map accepts `:model`, `:max-tokens`, `:temperature`, `:system`, `:tools`, `:tool-mode` (`:auto` or `:none`), and `:max-tool-rounds` (default 10).\n\n`llm/chat` is the multi-turn / agentic entry point: pass the full conversation\n(prior user and assistant turns) so the model has context — it is stateless, so you\nown the history. When you supply `:tools` and leave `:tool-mode` at `:auto`, it runs\na **tool-execution loop**: the model may request a tool call, the runtime runs your\nSema function, feeds the result back, and repeats — up to `:max-tool-rounds` — until\nthe model produces a final text answer (which is what's returned). Set\n`:tool-mode :none` to expose the tools but never auto-execute them. For a single\nstateless prompt with no history, `llm/complete` is simpler; for a streamed reply\nuse `llm/stream`.\n\n```sema\n;; Plain multi-turn: include the running history yourself.\n(llm/chat (list (message :user \"Capital of France?\")\n                (message :assistant \"Paris.\")\n                (message :user \"And its population?\"))\n          {:model \"gpt-4o-mini\"})\n\n;; Agentic: define a tool, the model can call it; runtime loops to a final answer.\n(deftool get-weather\n  \"Look up the weather for a city\"\n  {:city {:type :string :description \"City name\"}}\n  (lambda (city) (string-append \"Sunny in \" city)))\n\n(llm/chat (list (message :user \"What's the weather in Oslo?\"))\n          {:tools (list get-weather)})\n```"
+      "body": "Run a multi-message chat against the default provider and return the assistant's text reply. The first argument is a sequence of messages (build them with `(message :role \"...\")`). The optional opts map accepts `:model`, `:max-tokens` (omit to use the model's output limit), `:temperature`, `:system`, `:reasoning-effort`, `:timeout`, `:tools`, `:tool-mode` (`:auto` or `:none`), `:max-tool-rounds` (default 10), `:num-ctx`, `:keep-alive` (Ollama), and `:prompt-cache` (defaults to enabled when `:tools` are passed; off otherwise).\n\n`llm/chat` is the multi-turn / agentic entry point: pass the full conversation\n(prior user and assistant turns) so the model has context — it is stateless, so you\nown the history. When you supply `:tools` and leave `:tool-mode` at `:auto`, it runs\na **tool-execution loop**: the model may request a tool call, the runtime runs your\nSema function, feeds the result back, and repeats — up to `:max-tool-rounds` — until\nthe model produces a final text answer (which is what's returned). Set\n`:tool-mode :none` to expose the tools but never auto-execute them. For a single\nstateless prompt with no history, `llm/complete` is simpler; for a streamed reply\nuse `llm/stream`.\n\n```sema\n;; Plain multi-turn: include the running history yourself.\n(llm/chat (list (message :user \"Capital of France?\")\n                (message :assistant \"Paris.\")\n                (message :user \"And its population?\"))\n          {:model \"gpt-4o-mini\"})\n\n;; Agentic: define a tool, the model can call it; runtime loops to a final answer.\n(deftool get-weather\n  \"Look up the weather for a city\"\n  {:city {:type :string :description \"City name\"}}\n  (lambda (city) (string-append \"Sunny in \" city)))\n\n(llm/chat (list (message :user \"What's the weather in Oslo?\"))\n          {:tools (list get-weather)})\n```"
     },
     {
       "name": "llm/classify",
@@ -7878,7 +7878,7 @@
     {
       "name": "llm/last-usage",
       "module": "llm",
-      "summary": "Return token usage for the most recent LLM call as a map with `:prompt-tokens`, `:completion-tokens`, `:total-tokens`, `:model`, and (when pricing is known) `:cost-usd`. Returns nil if no call has been made yet.",
+      "summary": "Return token usage for the most recent LLM call as a map with `:prompt-tokens`, `:completion-tokens`, `:total-tokens`, `:cache-read-tokens`, `:cache-creation-tokens`, `:model`, and (when pricing is known) cache-aware `:cost-usd`. Returns nil if no call has been made yet.",
       "returns": "map or nil",
       "see_also": [
         "llm/session-usage",
@@ -7888,7 +7888,7 @@
       "examples": [
         "(llm/complete \"hi\")\n(llm/last-usage)   ; => {:prompt-tokens 8 :completion-tokens 12 :total-tokens 20 :model \"...\"}"
       ],
-      "body": "Return token usage for the most recent LLM call as a map with `:prompt-tokens`, `:completion-tokens`, `:total-tokens`, `:model`, and (when pricing is known) `:cost-usd`. Returns nil if no call has been made yet.\n\n```sema\n(llm/complete \"hi\")\n(llm/last-usage)   ; => {:prompt-tokens 8 :completion-tokens 12 :total-tokens 20 :model \"...\"}\n```",
+      "body": "Return token usage for the most recent LLM call as a map with `:prompt-tokens`, `:completion-tokens`, `:total-tokens`, `:cache-read-tokens`, `:cache-creation-tokens`, `:model`, and (when pricing is known) cache-aware `:cost-usd`. Returns nil if no call has been made yet.\n\n```sema\n(llm/complete \"hi\")\n(llm/last-usage)   ; => {:prompt-tokens 8 :completion-tokens 12 :total-tokens 20 :model \"...\"}\n```",
       "syntax": "(llm/last-usage)"
     },
     {
@@ -8062,7 +8062,7 @@
     {
       "name": "llm/session-usage",
       "module": "llm",
-      "summary": "Return cumulative token usage for the whole session as a map with `:prompt-tokens`, `:completion-tokens`, `:total-tokens`, and `:cost-usd`. The totals accumulate across all LLM calls until reset with `llm/reset-usage`.",
+      "summary": "Return cumulative token usage for the whole session as a map with `:prompt-tokens`, `:completion-tokens`, `:total-tokens`, `:cache-read-tokens`, `:cache-creation-tokens`, and cache-aware `:cost-usd`. The totals accumulate across all LLM calls until reset with `llm/reset-usage`.",
       "returns": "map",
       "see_also": [
         "llm/last-usage",
@@ -8072,7 +8072,7 @@
       "examples": [
         "(llm/session-usage)   ; => {:prompt-tokens 120 :completion-tokens 340 :total-tokens 460 :cost-usd 0.0021}"
       ],
-      "body": "Return cumulative token usage for the whole session as a map with `:prompt-tokens`, `:completion-tokens`, `:total-tokens`, and `:cost-usd`. The totals accumulate across all LLM calls until reset with `llm/reset-usage`.\n\n```sema\n(llm/session-usage)   ; => {:prompt-tokens 120 :completion-tokens 340 :total-tokens 460 :cost-usd 0.0021}\n```",
+      "body": "Return cumulative token usage for the whole session as a map with `:prompt-tokens`, `:completion-tokens`, `:total-tokens`, `:cache-read-tokens`, `:cache-creation-tokens`, and cache-aware `:cost-usd`. The totals accumulate across all LLM calls until reset with `llm/reset-usage`.\n\n```sema\n(llm/session-usage)   ; => {:prompt-tokens 120 :completion-tokens 340 :total-tokens 460 :cost-usd 0.0021}\n```",
       "syntax": "(llm/session-usage)"
     },
     {
@@ -8169,7 +8169,7 @@
     {
       "name": "llm/stream",
       "module": "llm",
-      "summary": "Stream a completion from the default provider, delivering the reply incrementally as it is generated instead of waiting for the whole thing. The first argument is a prompt string, a prompt value, or a messages sequence. An optional function argument is invoked with each text chunk as it arrives; with no callback, chunks are printed to stdout. The opts map accepts `:model`, `:max-tokens`, `:temperature`, and `:system`. Returns the **full accumulated** response string once streaming finishes.",
+      "summary": "Stream a completion from the default provider, delivering the reply incrementally as it is generated instead of waiting for the whole thing. The first argument is a prompt string, a prompt value, or a messages sequence. An optional function argument is invoked with each text chunk as it arrives; with no callback, chunks are printed to stdout. The opts map accepts `:model`, `:max-tokens` (omit to use the model's output limit), `:temperature`, `:system`, `:reasoning-effort`, `:num-ctx`, `:keep-alive` (Ollama), and `:prompt-cache` (defaults to off). Returns the **full accumulated** response string once streaming finishes.",
       "params": [
         {
           "name": "prompt"
@@ -8190,7 +8190,7 @@
       "examples": [
         ";; Print chunks live, and capture the full text in `full`.\n(define full\n  (llm/stream \"Tell me a short story\"\n              (fn (chunk) (display chunk))\n              {:max-tokens 200}))\n\n;; No callback: chunks stream straight to stdout, full string still returned.\n(llm/stream \"Count to five.\")"
       ],
-      "body": "Stream a completion from the default provider, delivering the reply incrementally as it is generated instead of waiting for the whole thing. The first argument is a prompt string, a prompt value, or a messages sequence. An optional function argument is invoked with each text chunk as it arrives; with no callback, chunks are printed to stdout. The opts map accepts `:model`, `:max-tokens`, `:temperature`, and `:system`. Returns the **full accumulated** response string once streaming finishes.\n\nUse this for responsive UIs/REPLs — show tokens as they come rather than a long\nsilent pause. The callback runs once per chunk (a partial fragment, not a whole\nword/sentence); accumulate or render them as you like. Because the full text is also\nreturned, you don't need to rebuild it yourself in the callback. For a single\nblocking call where you only need the final string, `llm/complete` is simpler.\n\n```sema\n;; Print chunks live, and capture the full text in `full`.\n(define full\n  (llm/stream \"Tell me a short story\"\n              (fn (chunk) (display chunk))\n              {:max-tokens 200}))\n\n;; No callback: chunks stream straight to stdout, full string still returned.\n(llm/stream \"Count to five.\")\n```"
+      "body": "Stream a completion from the default provider, delivering the reply incrementally as it is generated instead of waiting for the whole thing. The first argument is a prompt string, a prompt value, or a messages sequence. An optional function argument is invoked with each text chunk as it arrives; with no callback, chunks are printed to stdout. The opts map accepts `:model`, `:max-tokens` (omit to use the model's output limit), `:temperature`, `:system`, `:reasoning-effort`, `:num-ctx`, `:keep-alive` (Ollama), and `:prompt-cache` (defaults to off). Returns the **full accumulated** response string once streaming finishes.\n\nUse this for responsive UIs/REPLs — show tokens as they come rather than a long\nsilent pause. The callback runs once per chunk (a partial fragment, not a whole\nword/sentence); accumulate or render them as you like. Because the full text is also\nreturned, you don't need to rebuild it yourself in the callback. For a single\nblocking call where you only need the final string, `llm/complete` is simpler.\n\n```sema\n;; Print chunks live, and capture the full text in `full`.\n(define full\n  (llm/stream \"Tell me a short story\"\n              (fn (chunk) (display chunk))\n              {:max-tokens 200}))\n\n;; No callback: chunks stream straight to stdout, full string still returned.\n(llm/stream \"Count to five.\")\n```"
     },
     {
       "name": "llm/summarize",

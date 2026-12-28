@@ -81,15 +81,21 @@ For full control over request/response handling, you can define providers entire
 
 The `:complete` function receives a map with these keys:
 
-| Key               | Type           | Description                        |
-| ----------------- | -------------- | ---------------------------------- |
-| `:model`          | string         | Model name                         |
-| `:messages`       | list of maps   | Each has `:role` and `:content`    |
-| `:max-tokens`     | integer or nil | Token limit                        |
-| `:temperature`    | float or nil   | Sampling temperature               |
-| `:system`         | string or nil  | System prompt                      |
-| `:tools`          | list or nil    | Tool schemas (if tools are in use) |
-| `:stop-sequences` | list or nil    | Stop sequences for generation      |
+| Key               | Type                  | Description                        |
+| ----------------- | --------------------- | ---------------------------------- |
+| `:model`          | string                | Model name                         |
+| `:messages`       | list of maps          | Each has `:role` and `:content`    |
+| `:max-tokens`     | integer or nil        | Token limit                        |
+| `:temperature`    | float or nil          | Sampling temperature               |
+| `:system`         | string or nil         | System prompt                      |
+| `:reasoning-effort` | string or nil       | Reasoning effort tier              |
+| `:timeout`        | integer or nil        | Per-request timeout (ms)           |
+| `:num-ctx`        | integer or nil        | Ollama KV-cache context size       |
+| `:prompt-cache`   | boolean, map, or nil  | Prompt-caching mode (`#t` or `{:ttl "..."}`) |
+| `:prompt-cache-key` | string or nil       | Prompt-cache routing key           |
+| `:keep-alive`     | string, integer, or nil | Ollama model retention           |
+| `:tools`          | list or nil           | Tool schemas (if tools are in use) |
+| `:stop-sequences` | list or nil           | Stop sequences for generation      |
 
 ### Response Format
 
@@ -274,6 +280,12 @@ All providers are auto-configured from environment variables. Use `(llm/configur
 ¹ Streaming falls back to non-streaming (sends complete response as a single chunk).
 
 ² Vision requires a vision-capable model (e.g., `gemma3:4b`, `llava`).
+
+### Provider Runtime Notes
+
+- **Output limits and Anthropic streaming.** When `:max-tokens` is omitted, Sema omits `max_tokens` on providers that accept an unset cap and lets the model use its default output limit. Anthropic requires `max_tokens` on every request, so Sema defaults to the model's catalog output limit (capped at `16384` for non-streaming calls) and automatically uses internal SSE streaming whenever a larger `:max-tokens` is requested. Inspect any model's catalog limits with [`llm/model-info`](./cost#llm-model-info).
+- **Ollama long contexts and KV-cache retention.** Pass `:num-ctx` (sent as `options.num_ctx`) to size the Ollama context window beyond Ollama's default, and `:keep-alive` (for example `"30m"` or `0` to unload immediately) to keep the model and prefix KV cache resident between turns.
+- **Provider prompt caching.** See [Provider Prompt Caching](./caching#provider-prompt-caching) for per-provider wire translation (`cache_control`, `prompt_cache_key`, `x-grok-conv-id`).
 
 ### Default Models
 

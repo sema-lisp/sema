@@ -6,7 +6,7 @@ returns: "string"
 see_also: ["llm/complete", "llm/send", "llm/stream"]
 ---
 
-Run a multi-message chat against the default provider and return the assistant's text reply. The first argument is a sequence of messages (build them with `(message :role "...")`). The optional opts map accepts `:model`, `:max-tokens`, `:temperature`, `:system`, `:tools`, `:tool-mode` (`:auto` or `:none`), and `:max-tool-rounds` (default 10).
+Run a multi-message chat against the default provider and return the assistant's text reply. The first argument is a sequence of messages (build them with `(message :role "...")`). The optional opts map accepts `:model`, `:max-tokens` (omit to use the model's output limit), `:temperature`, `:system`, `:reasoning-effort`, `:timeout`, `:tools`, `:tool-mode` (`:auto` or `:none`), `:max-tool-rounds` (default 10), `:num-ctx`, `:keep-alive` (Ollama), and `:prompt-cache` (defaults to enabled when `:tools` are passed; off otherwise).
 
 `llm/chat` is the multi-turn / agentic entry point: pass the full conversation
 (prior user and assistant turns) so the model has context — it is stateless, so you

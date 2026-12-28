@@ -110,12 +110,15 @@ All completion and chat functions accept an options map with these keys:
 | Key            | Description                                                   |
 | -------------- | ------------------------------------------------------------- |
 | `:model`            | Model name (e.g. `"claude-haiku-4-5-20251001"`)               |
-| `:max-tokens`       | Maximum tokens in response                                    |
+| `:max-tokens`       | Maximum tokens in response (optional; omit to use the model's output limit) |
 | `:temperature`      | Sampling temperature (0.0–1.0)                                |
 | `:system`           | System prompt (for `llm/complete`)                            |
 | `:reasoning-effort` | Reasoning effort for thinking models — see below              |
 | `:tools`            | List of tool values (see [Tools & Agents](./tools-agents.md)) |
-| `:timeout`          | Per-call HTTP timeout in **milliseconds** (network providers; non-streaming) |
+| `:prompt-cache`     | Provider prompt caching: `#t`/`:auto`, `#f`/`:none`, or `{:ttl "1h"}` (see [Caching](./caching#provider-prompt-caching)) |
+| `:num-ctx`          | Ollama `options.num_ctx` KV-cache context size override       |
+| `:keep-alive`       | Ollama model retention duration string (e.g. `"30m"`) or integer seconds (`0` unloads) |
+| `:timeout`          | Per-call HTTP timeout in **milliseconds** (non-streaming calls; streaming calls use a 30s connect timeout and 120s per-chunk idle read timeout) |
 | `:tags` / `:metadata` | Observability tags/metadata — see [Backend Compatibility](./otel-compat.md) |
 
 ### Reasoning effort

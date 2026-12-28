@@ -54,15 +54,17 @@ and the status bar shows the session total, matching `(llm/session-usage)`.
 were served from (or written to) the provider's **prompt cache** — large savings
 when you repeat a stable prefix across calls.
 
-- **OpenAI** and **Gemini** (2.5+) cache *implicitly*: send the same long prefix
-  twice and the second call reports `:cache-read-tokens` automatically. Reads are
-  a subset of `:prompt-tokens`.
+- **OpenAI**, **Gemini** (2.5+), **Groq**, **xAI**, **Mistral**, **Moonshot**,
+  and **DeepSeek** report `:cache-read-tokens` as a subset of `:prompt-tokens`.
 - **Anthropic** reports `:cache-read-tokens` and `:cache-creation-tokens`
-  *separately* from `:prompt-tokens` (caching there is opt-in via `cache_control`).
+  *separately* from `:prompt-tokens` (attached via `cache_control` breakpoints
+  when `:prompt-cache` is enabled; see [Provider Prompt Caching](./caching#provider-prompt-caching)).
 - Providers that don't report cache counts leave these at `0`.
 
-> Cost is currently priced at the standard input rate; cached reads are reported
-> for visibility but not yet discounted in `:cost-usd`.
+`:cost-usd` and `llm/with-budget` price cache reads and writes using the model's
+`:cache-read-cost` and `:cache-write-cost` rates from the bundled catalog (when
+available), subtracting cached reads from `:prompt-tokens` on providers that
+report inclusive totals and adding them on Anthropic.
 
 ### `llm/reset-usage`
 
@@ -90,6 +92,25 @@ Check the pricing source and the snapshot date.
 (llm/pricing-status)
 ; => {:source "embedded" :updated-at "2026-06-18"}
 ```
+
+### `llm/model-info`
+
+Inspect pricing and token window limits for a model from the bundled
+[models.dev](https://models.dev) catalog, or `nil` when the model is unknown.
+Pass a model id for the canonical first-party entry, or a provider keyword and
+model id for provider-specific rates and limits.
+
+```sema
+(llm/model-info "claude-sonnet-4-6")
+; => {:cache-read-cost 0.3 :cache-write-cost 3.75 :context-window 1000000
+;     :input-cost 3.0 :output-cost 15.0 :output-limit 128000}
+
+(llm/model-info :openrouter "anthropic/claude-sonnet-4-6")
+```
+
+Returned keys (omitted when not published for a model): `:input-cost`,
+`:output-cost`, `:cache-read-cost`, `:cache-write-cost` (USD per 1M tokens),
+`:context-window`, `:input-limit`, and `:output-limit` (tokens).
 
 ## Budget Enforcement
 
@@ -163,7 +184,9 @@ Set custom pricing for a model (overrides both dynamic and built-in pricing). Co
 
 ### `llm/batch`
 
-Send multiple prompts concurrently and collect all results.
+Send multiple prompts concurrently and collect all results. When `:system` is
+set in the optional options map, provider prompt caching is enabled by default
+so batch items share the system-prompt prefix.
 
 ```sema
 (llm/batch (list "Translate 'hello' to French"
@@ -173,7 +196,8 @@ Send multiple prompts concurrently and collect all results.
 
 ### `llm/pmap`
 
-Map a function over items, sending all resulting prompts in parallel.
+Map a function over items, sending all resulting prompts in parallel. When
+`:system` is set, provider prompt caching is enabled by default.
 
 ```sema
 (llm/pmap

@@ -1,5 +1,65 @@
 # Changelog
 
+## 2.2.0
+
+### Features
+
+- Removed the hard `4096`-token `max_tokens` cap on LLM and agent requests and
+  added full output-limit and truncation control (#206, #207). Before, requests
+  without `:max-tokens` sent `4096` to every provider, which truncated long
+  responses and large tool calls, and `defagent` / `agent/run` had no
+  `:max-tokens`, `:temperature`, `:timeout`, or `:on-max-tokens` options.
+  Requests now omit `max_tokens` when unset on providers that allow it, and
+  Anthropic uses the model's catalog output limit (capped at `16384` by default
+  for non-streaming calls, with automatic internal SSE streaming when a larger
+  `:max-tokens` is requested). Added `(llm/model-info model)` /
+  `(llm/model-info provider model)` backed by the embedded `models.dev` catalog,
+  `(agent/max-tokens agent)`, per-agent and per-run `:max-tokens`,
+  `:temperature`, `:reasoning-effort`, `:timeout`, and `:on-max-tokens`
+  (`:return`, `:continue`, `:error`). Truncated tool calls are detected and
+  returned to the model as a retryable tool error instead of failing or running
+  with partial JSON. The 3-arg `agent/run` result map now includes
+  `:stop-reason`.
+- Added automatic long-context management and compaction to `agent/run` (#210).
+  Large tool results are bounded inline before entering history (default `51200`
+  bytes and `2000` lines, keeping head and tail with an omitted-size notice;
+  configurable with `:max-tool-result-bytes` and `:max-tool-result-lines`, or
+  `nil` for unlimited). The agent loop tracks context usage from provider
+  `prompt_tokens` plus a conservative trailing-delta estimate and compacts older
+  messages before hitting the model's context window or on provider overflow
+  errors and silent overflows (up to 2 reactive retries). Compaction preserves
+  tool-call / tool-result pairs, tries the live conversation prefix first to
+  reuse warm prompt caches, and falls back to flat-text progressive shrinking
+  while preserving the opening user prompt. Added `:compaction`,
+  `:context-window`, `:compact-at`, `:keep-recent-tokens`, `:num-ctx` (Ollama
+  `options.num_ctx`), `:on-compact`, and `:compactions` in the 3-arg result map.
+- Added provider prompt caching, cache-aware cost accounting, Ollama
+  `:keep-alive`, and idle stream timeouts (#209). Multi-turn and shared-prefix
+  calls (`agent/run`, `llm/chat` with `:tools`, `conversation/say`,
+  `conversation/say-as`, and `llm/batch` / `llm/pmap` with `:system`) enable
+  provider prompt caching by default; single-shot calls keep it off by default
+  so one-off Anthropic requests do not pay cache-write surcharges unless opted
+  in via `:prompt-cache #t` or `:prompt-cache {:ttl "1h"}`. Anthropic attaches
+  up to 4 `cache_control` breakpoints; official OpenAI, Azure OpenAI, Mistral,
+  and Moonshot send a 64-char `prompt_cache_key`; xAI sends `x-grok-conv-id`;
+  Ollama accepts `:keep-alive` (duration string or integer seconds). Usage
+  tracking (`llm/last-usage`, `llm/session-usage`, `agent/run` `:usage`, and
+  `llm/with-budget`) now prices `:cache-read-tokens` and
+  `:cache-creation-tokens` using the catalog's cache rates, handling Anthropic's
+  additive `input_tokens` and OpenAI/Gemini/Groq/xAI/Mistral/Moonshot/DeepSeek's
+  inclusive `prompt_tokens`. Streaming HTTP requests now use a `30s` connect
+  timeout and a `120s` per-chunk idle read timeout instead of no read timeout.
+
+### Fixes
+
+- Cassette lookup retains a legacy `max_tokens: 4096` fallback key so existing
+  cassettes recorded before `2.2.0` continue to replay without re-recording
+  (#207).
+- Compaction skips no-op cuts over an existing checkpoint summary, escalates to
+  full-history compaction when a single oversized tool turn leaves history above
+  the window, and reserves budget for the opening user message during flat-text
+  compaction (#210).
+
 ## 2.1.0
 
 ### Features

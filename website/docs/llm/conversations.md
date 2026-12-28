@@ -47,8 +47,10 @@ With options:
 
 ```sema
 (define conv (conversation/say conv "Explain more"
-  {:temperature 0.5 :max-tokens 500}))
+  {:temperature 0.5 :max-tokens 500 :reasoning-effort :low}))
 ```
+
+`conversation/say` and `conversation/say-as` enable [provider prompt caching](./caching#provider-prompt-caching) by default so repeated conversation prefixes reuse the provider's KV cache. Override per turn with `:prompt-cache #f` or `:prompt-cache {:ttl "1h"}`. Both also accept `:num-ctx` and `:keep-alive` for Ollama.
 
 ### `conversation/add-message`
 

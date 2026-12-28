@@ -40,7 +40,7 @@ Persistent, immutable conversation state with automatic LLM round-trips.
 
 ### [Tools & Agents](/docs/llm/tools-agents)
 
-Define tools the LLM can invoke, and build agents with system prompts, tools, and multi-turn loops.
+Define tools the LLM can invoke, and build agents with system prompts, tools, multi-turn loops, and automatic long-context compaction.
 
 ### [Embeddings & Similarity](/docs/llm/embeddings)
 
@@ -56,7 +56,7 @@ In-memory vector store for semantic search, plus vector math utilities (cosine s
 
 ### [Caching](/docs/llm/caching)
 
-In-memory LLM response caching for iterative development and deduplication.
+Persistent disk response caching (`llm/with-cache`) for iterative development and provider prompt caching (`:prompt-cache`) for multi-turn and shared-prefix workloads.
 
 ### [Cassettes (Record & Replay)](/docs/llm/cassettes)
 

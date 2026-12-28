@@ -412,11 +412,13 @@ pub(super) fn register(env: &Env) {
         let mut temperature = None;
         let mut max_tokens = None;
         let mut system = None;
+        let mut reasoning_effort = None;
         if let Some(opts_val) = args.get(2) {
             if let Some(opts) = opts_val.as_map_rc() {
                 temperature = opts.opt_f64("temperature");
-                max_tokens = opts.opt_int("max-tokens").map(|n| n as u32);
+                max_tokens = parse_opt_max_tokens(&opts)?.flatten();
                 system = opts.opt_str("system");
+                reasoning_effort = opts.opt_name("reasoning-effort");
             }
         }
 
@@ -430,8 +432,10 @@ pub(super) fn register(env: &Env) {
 
         let mut request = ChatRequest::new(conv.model.clone(), chat_messages);
         request.temperature = temperature;
-        request.max_tokens = max_tokens.or(Some(4096));
+        request.max_tokens = max_tokens;
         request.system = system;
+        request.reasoning_effort = reasoning_effort;
+        request.timeout_ms = opt_timeout_ms(args.get(2));
 
         // Build the new conversation (user message + assistant reply appended).
         // Shared by the sync and async paths — conversation state mutation (the
@@ -802,10 +806,12 @@ pub(super) fn register(env: &Env) {
         // Parse optional opts
         let mut temperature = None;
         let mut max_tokens = None;
+        let mut reasoning_effort = None;
         if let Some(opts_val) = args.get(3) {
             if let Some(opts) = opts_val.as_map_rc() {
                 temperature = opts.opt_f64("temperature");
-                max_tokens = opts.opt_int("max-tokens").map(|n| n as u32);
+                max_tokens = parse_opt_max_tokens(&opts)?.flatten();
+                reasoning_effort = opts.opt_name("reasoning-effort");
             }
         }
 
@@ -820,8 +826,10 @@ pub(super) fn register(env: &Env) {
 
         let mut request = ChatRequest::new(conv.model.clone(), chat_messages);
         request.temperature = temperature;
-        request.max_tokens = max_tokens.or(Some(4096));
+        request.max_tokens = max_tokens;
         request.system = Some(system_override);
+        request.reasoning_effort = reasoning_effort;
+        request.timeout_ms = opt_timeout_ms(args.get(3));
 
         // Build new conversation preserving the original system message (not the
         // override). Shared by the sync and async paths — conversation state

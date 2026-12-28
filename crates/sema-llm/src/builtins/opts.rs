@@ -58,7 +58,76 @@ pub(super) fn parse_fallback_entry(v: &Value) -> Result<FallbackEntry, SemaError
 pub(super) fn opt_timeout_ms(opts_arg: Option<&Value>) -> Option<u64> {
     opts_arg
         .and_then(|v| v.opt_int("timeout"))
-        .map(|n| n as u32 as u64)
+        .filter(|&n| n > 0)
+        .map(|n| n as u64)
+}
+
+/// Read an optional positive integer `:max-tokens` from an options map.
+/// `None` (key absent) and `nil` both return `Ok(None)`. Non-positive or
+/// non-integer values return an error.
+pub(super) fn parse_opt_max_tokens(
+    opts: &BTreeMap<Value, Value>,
+) -> Result<Option<Option<u32>>, SemaError> {
+    let Some(v) = opts.get(&Value::keyword("max-tokens")) else {
+        return Ok(None);
+    };
+    if v.is_nil() {
+        return Ok(Some(None));
+    }
+    let n = v
+        .as_int()
+        .ok_or_else(|| SemaError::type_error("positive integer", v.type_name()))?;
+    let positive = u32::try_from(n)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| SemaError::eval(":max-tokens must be a positive integer"))?;
+    Ok(Some(Some(positive)))
+}
+
+/// Read an optional positive integer `:timeout` (milliseconds) from an options map.
+pub(super) fn parse_opt_timeout_ms(
+    opts: &BTreeMap<Value, Value>,
+) -> Result<Option<Option<u64>>, SemaError> {
+    let Some(v) = opts.get(&Value::keyword("timeout")) else {
+        return Ok(None);
+    };
+    if v.is_nil() {
+        return Ok(Some(None));
+    }
+    let n = v
+        .as_int()
+        .ok_or_else(|| SemaError::type_error("positive integer", v.type_name()))?;
+    let positive = u64::try_from(n)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| SemaError::eval(":timeout must be a positive integer (ms)"))?;
+    Ok(Some(Some(positive)))
+}
+
+/// Read an optional `:temperature` from an options map.
+pub(super) fn parse_opt_temperature(
+    opts: &BTreeMap<Value, Value>,
+) -> Result<Option<Option<f64>>, SemaError> {
+    let Some(v) = opts.get(&Value::keyword("temperature")) else {
+        return Ok(None);
+    };
+    if v.is_nil() {
+        return Ok(Some(None));
+    }
+    let t = v
+        .as_float()
+        .ok_or_else(|| SemaError::type_error("number", v.type_name()))?;
+    Ok(Some(Some(t)))
+}
+
+/// Read an optional `:on-max-tokens` override from an options map.
+pub(super) fn parse_opt_on_max_tokens(
+    opts: &BTreeMap<Value, Value>,
+) -> Result<Option<sema_core::OnMaxTokens>, SemaError> {
+    let Some(v) = opts.get(&Value::keyword("on-max-tokens")) else {
+        return Ok(None);
+    };
+    sema_core::OnMaxTokens::from_value(v)
 }
 
 /// Read an optional list-of-strings option for observability tags: `:tags ["a" "b"]`,

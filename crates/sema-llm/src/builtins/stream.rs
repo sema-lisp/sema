@@ -10,12 +10,12 @@ pub(super) fn prepare_stream_cassette(
     chunk_cb: &mut dyn FnMut(&str) -> Result<(), crate::types::LlmError>,
     span: &sema_otel::LlmSpan,
 ) -> Result<StreamCassettePlan, SemaError> {
-    if current_cassette_scope().is_none() {
+    let Some(scope) = current_cassette_scope() else {
         return Ok(StreamCassettePlan::Live { record_key: None });
-    }
+    };
 
-    let key = compute_cache_key(request);
-    match cassette_decide(&key).expect("cassette scope checked above") {
+    let (key, decision) = cassette_decide_for_request(&scope, request);
+    match decision {
         crate::cassette::Decision::Replay(entry) => {
             enforce_stored_model_policy(&entry.provider, &entry.model, PolicySource::Cassette)?;
             let mut completion = Completion::new(
@@ -166,17 +166,23 @@ pub(super) fn parse_stream_args(args: &[Value]) -> Result<StreamArgs, SemaError>
     let mut max_tokens = None;
     let mut temperature = None;
     let mut system = None;
+    let mut reasoning_effort = None;
+    let mut timeout_ms = None;
     if let Some(ref opts) = opts_map {
         model = opts.opt_str("model").unwrap_or_default();
-        max_tokens = opts.opt_int("max-tokens").map(|n| n as u32);
+        max_tokens = parse_opt_max_tokens(opts)?.flatten();
         temperature = opts.opt_f64("temperature");
         system = opts.opt_str("system");
+        reasoning_effort = opts.opt_name("reasoning-effort");
+        timeout_ms = parse_opt_timeout_ms(opts)?.flatten();
     }
 
     let mut request = ChatRequest::new(model, messages);
-    request.max_tokens = max_tokens.or(Some(4096));
+    request.max_tokens = max_tokens;
     request.temperature = temperature;
     request.system = system;
+    request.reasoning_effort = reasoning_effort;
+    request.timeout_ms = timeout_ms;
     Ok((request, callback, opts_map))
 }
 
@@ -584,10 +590,9 @@ pub(super) fn stream_run_begin(
     let defer_deltas = output_policy_active();
 
     let cassette_scope = current_cassette_scope();
-    let cassette_decision = cassette_scope.as_ref().map(|scope| {
-        let key = compute_cache_key(&request);
-        (key.clone(), scope.borrow().decide(&key))
-    });
+    let cassette_decision = cassette_scope
+        .as_ref()
+        .map(|scope| cassette_decide_for_request(scope, &request));
     let mut buffered = std::collections::VecDeque::new();
     let mut cassette_record_key = None;
     let mut prefilled = false;

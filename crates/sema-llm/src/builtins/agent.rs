@@ -89,6 +89,123 @@ pub(super) fn tool_policy_subject_to_value(subject: &sema_core::ToolPolicySubjec
 /// Bound runaway error loops across the agent conversation (mirrors `run_tool_loop`).
 pub(super) const MAX_CONSECUTIVE_TOOL_ERRORS: usize = 5;
 
+/// Cap on automatic continuations when `:on-max-tokens :continue` is selected.
+const MAX_CONTINUATIONS: usize = 3;
+
+const CONTINUATION_PROMPT: &str =
+    "Continue from where you stopped without repeating previous text.";
+
+/// Normalize a provider stop reason (plus `hit_max_turns`) to a canonical Sema keyword name.
+pub(super) fn normalize_stop_reason(raw: Option<&str>, hit_max_turns: bool) -> String {
+    if hit_max_turns {
+        return "max-turns".to_string();
+    }
+    match raw {
+        None | Some("end_turn" | "stop" | "STOP") => "end-turn".to_string(),
+        Some("max_tokens" | "length" | "MAX_TOKENS" | "max_output_tokens") => {
+            "max-tokens".to_string()
+        }
+        Some("tool_use" | "tool_calls") => "tool-use".to_string(),
+        Some("stop_sequence") => "stop-sequence".to_string(),
+        Some("content_filter" | "SAFETY" | "RECITATION") => "content-filter".to_string(),
+        Some("cache_hit") => "cache-hit".to_string(),
+        Some(other) => other.to_ascii_lowercase().replace('_', "-"),
+    }
+}
+
+fn truncated_tool_call_error(tool_name: &str, max_tokens: Option<u32>) -> String {
+    match max_tokens {
+        Some(limit) => format!(
+            "Error: tool call '{tool_name}' arguments were truncated because the response hit \
+             max_tokens ({limit}). Split the output into smaller chunks or use incremental edits."
+        ),
+        None => format!(
+            "Error: tool call '{tool_name}' arguments were truncated because the response hit \
+             the model output token limit. Split the output into smaller chunks or use \
+             incremental edits."
+        ),
+    }
+}
+
+fn max_tokens_abort_error(max_tokens: Option<u32>) -> String {
+    match max_tokens {
+        Some(limit) => format!("response truncated at max_tokens ({limit})"),
+        None => "response truncated at the model output token limit".to_string(),
+    }
+}
+
+struct ResolvedAgentRunOpts {
+    model: String,
+    max_tokens: Option<u32>,
+    temperature: Option<f64>,
+    reasoning_effort: Option<String>,
+    timeout_ms: Option<u64>,
+    max_rounds: usize,
+    on_max_tokens: sema_core::OnMaxTokens,
+}
+
+/// Resolve per-run overrides with precedence `agent/run opts > agent > None/default`.
+fn resolve_agent_run_overrides(
+    agent: &Agent,
+    opts: Option<&BTreeMap<Value, Value>>,
+) -> Result<ResolvedAgentRunOpts, SemaError> {
+    let mut resolved = ResolvedAgentRunOpts {
+        model: agent.model.clone(),
+        max_tokens: agent.max_tokens,
+        temperature: agent.temperature,
+        reasoning_effort: agent.reasoning_effort.clone(),
+        timeout_ms: agent.timeout_ms,
+        max_rounds: agent.max_turns,
+        on_max_tokens: agent.on_max_tokens.unwrap_or_default(),
+    };
+    if let Some(o) = opts {
+        if let Some(m) = o.opt_str("model") {
+            resolved.model = m;
+        }
+        if let Some(mt) = parse_opt_max_tokens(o)? {
+            resolved.max_tokens = mt;
+        }
+        if let Some(t) = parse_opt_temperature(o)? {
+            resolved.temperature = t;
+        }
+        if let Some(v) = o.get(&Value::keyword("reasoning-effort")) {
+            if v.is_nil() {
+                resolved.reasoning_effort = None;
+            } else {
+                let effort = v
+                    .as_keyword()
+                    .or_else(|| v.as_str().map(str::to_string))
+                    .ok_or_else(|| SemaError::type_error("keyword or string", v.type_name()))?;
+                resolved.reasoning_effort = Some(effort);
+            }
+        }
+        if let Some(timeout) = parse_opt_timeout_ms(o)? {
+            resolved.timeout_ms = timeout;
+        }
+        if let Some(v) = o.get(&Value::keyword("max-turns")) {
+            if !v.is_nil() {
+                let n = v
+                    .as_int()
+                    .ok_or_else(|| SemaError::type_error("integer", v.type_name()))?;
+                if n < 0 {
+                    return Err(SemaError::eval(":max-turns must be a non-negative integer"));
+                }
+                resolved.max_rounds = n as usize;
+            }
+        }
+        if let Some(omt) = parse_opt_on_max_tokens(o)? {
+            resolved.on_max_tokens = omt;
+        }
+    }
+    Ok(resolved)
+}
+
+pub(super) struct ToolLoopOutcome {
+    pub(super) content: String,
+    pub(super) messages: Vec<ChatMessage>,
+    pub(super) stop_reason: String,
+}
+
 /// Per-run state for the non-blocking runtime agent loop. Lives in the thread-local
 /// `AGENT_RUNS` slab keyed by an integer token handed to Sema, so it survives every
 /// inter-round and inter-tool suspension (the slab is on the VM thread; nothing
@@ -105,6 +222,8 @@ pub(super) struct AgentLoopState {
     temperature: Option<f64>,
     system: Option<String>,
     reasoning_effort: Option<String>,
+    timeout_ms: Option<u64>,
+    on_max_tokens: sema_core::OnMaxTokens,
     on_tool_call: Option<Value>,
     /// The `:authorize-tool-call` callback: asked once per call, after validation
     /// and before the handler runs. Only the keyword `:allow` lets the handler run.
@@ -112,14 +231,19 @@ pub(super) struct AgentLoopState {
     on_text: Option<Value>,
     round: usize,
     max_rounds: usize,
+    continuations: usize,
+    accumulated_content: String,
     consecutive_errors: usize,
     pending_tool_calls: Vec<ToolCall>,
     last_content: String,
+    last_stop_reason: Option<String>,
+    hit_max_turns: bool,
     first_input: String,
     /// Set once the loop should stop (no tool calls, round cap, or consec-error abort).
     done: bool,
-    /// Non-empty error message when the run aborted (consecutive tool errors); raised
-    /// by `__agent-finish` so the abort surfaces to the caller like the blocking path.
+    /// Non-empty error message when the run aborted (consecutive tool errors or
+    /// `:on-max-tokens :error`); raised by `__agent-finish` so the abort surfaces
+    /// to the caller like the blocking path.
     abort_error: Option<String>,
     /// Whether a final plain-assistant message has been appended to `messages`.
     final_pushed: bool,
@@ -311,7 +435,7 @@ pub(super) fn agent_begin(args: &[Value]) -> Result<Value, SemaError> {
         .as_ref()
         .and_then(|o| o.get(&Value::keyword("on-text")).cloned());
     let authorize_tool_call = authorize_option(opts.as_deref())?;
-    let reasoning_effort = opts.as_ref().and_then(|o| o.opt_name("reasoning-effort"));
+    let resolved = resolve_agent_run_overrides(&agent, opts.as_deref())?;
 
     // :session — seed history + conversation-id from a prior Conversation.
     let (session_messages, session_conv_id): (Vec<ChatMessage>, Option<String>) =
@@ -421,32 +545,40 @@ pub(super) fn agent_begin(args: &[Value]) -> Result<Value, SemaError> {
         }
     }
 
+    let agent_model = resolved.model.clone();
+    let max_rounds = resolved.max_rounds;
     let state = AgentLoopState {
         messages,
         tools: agent.tools.clone(),
         tool_schemas,
-        model: agent.model.clone(),
-        max_tokens: Some(4096),
-        temperature: None,
+        model: resolved.model,
+        max_tokens: resolved.max_tokens,
+        temperature: resolved.temperature,
         system,
-        reasoning_effort,
+        reasoning_effort: resolved.reasoning_effort,
+        timeout_ms: resolved.timeout_ms,
+        on_max_tokens: resolved.on_max_tokens,
         on_tool_call,
         authorize_tool_call,
         on_text,
         round: 0,
-        max_rounds: agent.max_turns,
+        max_rounds,
+        continuations: 0,
+        accumulated_content: String::new(),
         consecutive_errors: 0,
         pending_tool_calls: Vec::new(),
         last_content: String::new(),
+        last_stop_reason: None,
+        hit_max_turns: false,
         first_input,
-        done: false,
+        done: max_rounds == 0,
         abort_error: None,
         final_pushed: false,
         output_conv_id,
         has_opts,
         memory_handle,
         pre_user_count,
-        agent_model: agent.model.clone(),
+        agent_model,
         agent_span: Some(agent_span),
         conv_guard,
         usage_scope: Some(open_usage_scope()),
@@ -489,6 +621,8 @@ pub(super) fn chat_begin(args: &[Value]) -> Result<Value, SemaError> {
     let mut temperature = None;
     let mut system = None;
     let mut reasoning_effort = None;
+    let mut timeout_ms = None;
+    let mut on_max_tokens = sema_core::OnMaxTokens::Return;
     let mut tools: Vec<Value> = Vec::new();
     let mut tool_mode = "auto".to_string();
     let mut max_tool_rounds = 10usize;
@@ -499,10 +633,14 @@ pub(super) fn chat_begin(args: &[Value]) -> Result<Value, SemaError> {
     if let Some(ref o) = opts {
         conv_scope = ConvScope::from_opts(Some(o));
         model = o.opt_str("model").unwrap_or_default();
-        max_tokens = o.opt_int("max-tokens").map(|n| n as u32);
+        max_tokens = parse_opt_max_tokens(o)?.flatten();
         temperature = o.opt_f64("temperature");
         system = o.opt_str("system");
         reasoning_effort = o.opt_name("reasoning-effort");
+        timeout_ms = parse_opt_timeout_ms(o)?.flatten();
+        if let Some(omt) = parse_opt_on_max_tokens(o)? {
+            on_max_tokens = omt;
+        }
         on_tool_call = o.get(&Value::keyword("on-tool-call")).cloned();
         if let Some(t) = o.get(&Value::keyword("tools")).and_then(|v| v.as_seq()) {
             tools = t.to_vec();
@@ -566,16 +704,22 @@ pub(super) fn chat_begin(args: &[Value]) -> Result<Value, SemaError> {
         temperature,
         system,
         reasoning_effort,
+        timeout_ms,
+        on_max_tokens,
         on_tool_call,
         authorize_tool_call: None, // llm/chat has no per-call authorization hook
         on_text: None,             // llm/chat doesn't stream
         round: 0,
         max_rounds: max_tool_rounds,
+        continuations: 0,
+        accumulated_content: String::new(),
         consecutive_errors: 0,
         pending_tool_calls: Vec::new(),
         last_content: String::new(),
+        last_stop_reason: None,
+        hit_max_turns: false,
         first_input,
-        done: false,
+        done: max_tool_rounds == 0,
         abort_error: None,
         final_pushed: false,
         output_conv_id,
@@ -605,16 +749,25 @@ pub(super) fn chat_begin(args: &[Value]) -> Result<Value, SemaError> {
 /// runtime decoder or inline for the synchronous fallback. Short-borrows the slab.
 pub(super) fn agent_apply_step_response(
     token: u64,
-    resp: ChatResponse,
+    mut resp: ChatResponse,
 ) -> Result<Value, SemaError> {
     AGENT_RUNS.with(|r| {
         let mut slab = r.borrow_mut();
         let st = slab
             .get_mut(&token)
             .ok_or_else(|| SemaError::Llm("agent-run handle not found".to_string()))?;
-        st.last_content = resp.content.clone();
+        let truncated = crate::types::is_max_tokens_stop(resp.stop_reason.as_deref());
+        st.last_stop_reason = resp.stop_reason.clone();
         let has_tools = !resp.tool_calls.is_empty();
         if has_tools {
+            if truncated {
+                for tc in &mut resp.tool_calls {
+                    tc.arguments_truncated = true;
+                }
+            }
+            st.continuations = 0;
+            st.accumulated_content.clear();
+            st.last_content = resp.content.clone();
             // Echo the assistant turn carrying tool_calls BEFORE the tool results, so
             // every provider can correlate them (OpenAI rejects orphan tool results).
             st.messages.push(ChatMessage::assistant_with_tool_calls(
@@ -630,9 +783,62 @@ pub(super) fn agent_apply_step_response(
             // tool-call turn that a follow-up run would feed back and providers reject.
             if st.round >= st.max_rounds {
                 st.done = true;
+                st.hit_max_turns = true;
+            }
+        } else if truncated {
+            match st.on_max_tokens {
+                sema_core::OnMaxTokens::Return => {
+                    if !st.accumulated_content.is_empty() {
+                        st.accumulated_content.push_str(&resp.content);
+                        st.last_content = st.accumulated_content.clone();
+                        if !resp.content.is_empty() {
+                            st.messages
+                                .push(ChatMessage::new("assistant", resp.content));
+                        }
+                        st.final_pushed = true;
+                    } else {
+                        st.last_content = resp.content;
+                    }
+                    st.done = true;
+                }
+                sema_core::OnMaxTokens::Error => {
+                    st.last_content = resp.content;
+                    st.done = true;
+                    st.abort_error = Some(max_tokens_abort_error(st.max_tokens));
+                }
+                sema_core::OnMaxTokens::Continue => {
+                    st.accumulated_content.push_str(&resp.content);
+                    st.last_content = st.accumulated_content.clone();
+                    if st.continuations < MAX_CONTINUATIONS {
+                        st.messages
+                            .push(ChatMessage::new("assistant", resp.content));
+                        st.messages
+                            .push(ChatMessage::new("user", CONTINUATION_PROMPT));
+                        st.continuations += 1;
+                        st.done = false;
+                    } else {
+                        if !resp.content.is_empty() {
+                            st.messages
+                                .push(ChatMessage::new("assistant", resp.content));
+                        }
+                        st.final_pushed = true;
+                        st.done = true;
+                    }
+                }
             }
         } else {
-            // No tool calls → final turn; `__agent-finish` appends the plain assistant.
+            // No tool calls and not truncated → final turn.
+            if !st.accumulated_content.is_empty() {
+                st.accumulated_content.push_str(&resp.content);
+                st.last_content = st.accumulated_content.clone();
+                if !resp.content.is_empty() {
+                    st.messages
+                        .push(ChatMessage::new("assistant", resp.content));
+                }
+                st.final_pushed = true;
+            } else {
+                st.last_content = resp.content;
+            }
             st.done = true;
         }
         let mut map = BTreeMap::new();
@@ -665,10 +871,11 @@ pub(super) fn agent_step(ctx: &EvalContext, token: u64) -> sema_core::runtime::N
             return Ok(StepPrep::Done);
         }
         let mut request = ChatRequest::new(st.model.clone(), st.messages.clone());
-        request.max_tokens = st.max_tokens.or(Some(4096));
+        request.max_tokens = st.max_tokens;
         request.temperature = st.temperature;
         request.system = st.system.clone();
         request.reasoning_effort = st.reasoning_effort.clone();
+        request.timeout_ms = st.timeout_ms;
         request.tools = st.tool_schemas.clone();
         Ok::<_, SemaError>(StepPrep::Run(Box::new(request), st.on_text.clone()))
     })?;
@@ -737,12 +944,7 @@ pub(super) fn agent_step(ctx: &EvalContext, token: u64) -> sema_core::runtime::N
 pub(super) fn agent_exec_tools(ctx: &EvalContext, token: u64) -> sema_core::runtime::NativeResult {
     use sema_core::runtime::NativeOutcome;
     // Short-borrow: copy out the pending calls + tool set + callback, then drop.
-    let (pending, tools, on_tool_call, authorize): (
-        Vec<ToolCall>,
-        Vec<Value>,
-        Option<Value>,
-        Option<Value>,
-    ) = AGENT_RUNS.with(|r| {
+    let (pending, tools, on_tool_call, authorize, max_tokens) = AGENT_RUNS.with(|r| {
         let mut slab = r.borrow_mut();
         let st = slab
             .get_mut(&token)
@@ -753,9 +955,23 @@ pub(super) fn agent_exec_tools(ctx: &EvalContext, token: u64) -> sema_core::runt
             st.tools.clone(),
             st.on_tool_call.clone(),
             st.authorize_tool_call.clone(),
+            st.max_tokens,
         ))
     })?;
-    let denied = preflight_tool_calls(&pending, &tools)?;
+    let non_truncated: Vec<ToolCall> = pending
+        .iter()
+        .filter(|tc| !tc.arguments_truncated)
+        .cloned()
+        .collect();
+    let mut denied = preflight_tool_calls(&non_truncated, &tools)?;
+    for tc in &pending {
+        if tc.arguments_truncated {
+            denied.insert(
+                tc.id.clone(),
+                truncated_tool_call_error(&tc.name, max_tokens),
+            );
+        }
+    }
 
     // Cooperative runtime path (Task 04/06): a tool handler may SUSPEND (e.g.
     // `mcp/call`'s runtime external wait, or an `async/await` inside the handler),
@@ -1450,6 +1666,8 @@ pub(super) fn agent_finish(token: u64, finish_error: Option<String>) -> Result<V
             .map(|s| s.usage())
             .unwrap_or_default();
         map.insert(Value::keyword("usage"), agent_usage_value(&usage));
+        let stop_reason = normalize_stop_reason(st.last_stop_reason.as_deref(), st.hit_max_turns);
+        map.insert(Value::keyword("stop-reason"), Value::keyword(&stop_reason));
         Ok(Value::map(map))
     } else {
         Ok(Value::string(&result))
@@ -1498,6 +1716,8 @@ pub(super) fn run_tool_loop(
     temperature: Option<f64>,
     system: Option<String>,
     reasoning_effort: Option<String>,
+    timeout_ms: Option<u64>,
+    on_max_tokens: sema_core::OnMaxTokens,
     tools: &[Value],
     tool_schemas: &[ToolSchema],
     max_rounds: usize,
@@ -1506,7 +1726,7 @@ pub(super) fn run_tool_loop(
     on_text: Option<&Value>,
     agent_name: Option<&str>,
     ids: ConvScope,
-) -> Result<(String, Vec<ChatMessage>), SemaError> {
+) -> Result<ToolLoopOutcome, SemaError> {
     // Open the conversation/session/user scope FIRST so the agent span and every
     // nested chat/tool span carry the same gen_ai.conversation.id (+ session.id /
     // user.id). A caller-supplied id wins; otherwise generate a fresh one.
@@ -1529,18 +1749,24 @@ pub(super) fn run_tool_loop(
         .map(|m| m.content.to_text())
         .unwrap_or_default();
     let mut last_content = String::new();
+    let mut accumulated_content = String::new();
+    let mut last_stop_reason: Option<String> = None;
+    let mut hit_max_turns = false;
+    let mut continuations: usize = 0;
+    let mut round: usize = 0;
     // Bound runaway error loops: if the model keeps issuing failing tool calls
     // and never recovers, abort rather than burning every round. Reset on any
     // successful tool call.
     const MAX_CONSECUTIVE_TOOL_ERRORS: usize = 5;
     let mut consecutive_errors: usize = 0;
 
-    for _round in 0..max_rounds {
+    while round < max_rounds {
         let mut request = ChatRequest::new(model.clone(), messages.clone());
-        request.max_tokens = max_tokens.or(Some(4096));
+        request.max_tokens = max_tokens;
         request.temperature = temperature;
         request.system = system.clone();
         request.reasoning_effort = reasoning_effort.clone();
+        request.timeout_ms = timeout_ms;
         request.tools = tool_schemas.to_vec();
 
         // Stream the assistant text live when the caller supplied :on-text;
@@ -1557,27 +1783,106 @@ pub(super) fn run_tool_loop(
                 return Err(e);
             }
         };
-        let response = match completion.charge() {
+        let mut response = match completion.charge() {
             Ok(r) => r,
             Err(e) => {
                 _agent_span.record_error("budget_error", &e.to_string());
                 return Err(e);
             }
         };
-        last_content = response.content.clone();
+        let truncated = crate::types::is_max_tokens_stop(response.stop_reason.as_deref());
+        last_stop_reason = response.stop_reason.clone();
 
         if response.tool_calls.is_empty() {
-            // Push final assistant message onto history
-            if !last_content.is_empty() {
-                messages.push(ChatMessage::new("assistant", last_content.clone()));
+            if truncated {
+                match on_max_tokens {
+                    sema_core::OnMaxTokens::Return => {
+                        if !accumulated_content.is_empty() {
+                            accumulated_content.push_str(&response.content);
+                            last_content = accumulated_content;
+                        } else {
+                            last_content = response.content.clone();
+                        }
+                        if !response.content.is_empty() {
+                            messages.push(ChatMessage::new("assistant", response.content));
+                        }
+                        _agent_span.set_trace_io(&first_input, &last_content);
+                        return Ok(ToolLoopOutcome {
+                            content: last_content,
+                            messages,
+                            stop_reason: normalize_stop_reason(last_stop_reason.as_deref(), false),
+                        });
+                    }
+                    sema_core::OnMaxTokens::Error => {
+                        let msg = max_tokens_abort_error(max_tokens);
+                        _agent_span.record_error("max_tokens", &msg);
+                        return Err(SemaError::Llm(msg));
+                    }
+                    sema_core::OnMaxTokens::Continue => {
+                        accumulated_content.push_str(&response.content);
+                        last_content = accumulated_content.clone();
+                        if continuations < MAX_CONTINUATIONS {
+                            messages.push(ChatMessage::new("assistant", response.content));
+                            messages.push(ChatMessage::new("user", CONTINUATION_PROMPT));
+                            continuations += 1;
+                            continue;
+                        }
+                        if !response.content.is_empty() {
+                            messages.push(ChatMessage::new("assistant", response.content));
+                        }
+                        _agent_span.set_trace_io(&first_input, &last_content);
+                        return Ok(ToolLoopOutcome {
+                            content: last_content,
+                            messages,
+                            stop_reason: normalize_stop_reason(last_stop_reason.as_deref(), false),
+                        });
+                    }
+                }
+            }
+            if !accumulated_content.is_empty() {
+                accumulated_content.push_str(&response.content);
+                last_content = accumulated_content;
+            } else {
+                last_content = response.content.clone();
+            }
+            if !response.content.is_empty() {
+                messages.push(ChatMessage::new("assistant", response.content));
             }
             _agent_span.set_trace_io(&first_input, &last_content);
-            return Ok((last_content, messages));
+            return Ok(ToolLoopOutcome {
+                content: last_content,
+                messages,
+                stop_reason: normalize_stop_reason(last_stop_reason.as_deref(), false),
+            });
         }
-        // Gate the entire batch before any callback, validation predicate, or handler.
+
+        if truncated {
+            for tc in &mut response.tool_calls {
+                tc.arguments_truncated = true;
+            }
+        }
+        continuations = 0;
+        accumulated_content.clear();
+        last_content = response.content.clone();
+
+        // Gate the non-truncated batch before any callback, validation predicate, or handler.
         // A hard denial aborts the round with zero tool side effects; `:tool-error`
-        // denials become correlated tool results while allowed siblings may proceed.
-        let denied = preflight_tool_calls(&response.tool_calls, tools)?;
+        // denials and truncated calls become correlated tool results.
+        let non_truncated: Vec<ToolCall> = response
+            .tool_calls
+            .iter()
+            .filter(|tc| !tc.arguments_truncated)
+            .cloned()
+            .collect();
+        let mut denied = preflight_tool_calls(&non_truncated, tools)?;
+        for tc in &response.tool_calls {
+            if tc.arguments_truncated {
+                denied.insert(
+                    tc.id.clone(),
+                    truncated_tool_call_error(&tc.name, max_tokens),
+                );
+            }
+        }
 
         // Echo the assistant turn that invoked the tools, carrying the tool_calls
         // so the provider can correlate the tool results that follow. This MUST be
@@ -1587,6 +1892,11 @@ pub(super) fn run_tool_loop(
             response.content.clone(),
             response.tool_calls.clone(),
         ));
+
+        round += 1;
+        if round >= max_rounds {
+            hit_max_turns = true;
+        }
 
         // Execute each tool call and add results
         for tc in &response.tool_calls {
@@ -1699,7 +2009,11 @@ pub(super) fn run_tool_loop(
         messages.push(ChatMessage::new("assistant", last_content.clone()));
     }
     _agent_span.set_trace_io(&first_input, &last_content);
-    Ok((last_content, messages))
+    Ok(ToolLoopOutcome {
+        content: last_content,
+        messages,
+        stop_reason: normalize_stop_reason(last_stop_reason.as_deref(), hit_max_turns),
+    })
 }
 
 /// Execute a tool call by finding the handler and invoking it.
@@ -1747,6 +2061,7 @@ pub(super) fn execute_tool_call(
                 name: name.to_string(),
                 arguments: arguments.clone(),
                 thought_signature: None,
+                arguments_truncated: false,
             },
             effective_tool_args(&tool_def.parameters, arguments, &tool_def.handler),
         );
@@ -2101,8 +2416,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
             .as_ref()
             .and_then(|o| o.get(&Value::keyword("on-text")).cloned());
 
-        // Optional per-run reasoning effort, e.g. (agent/run a msg {:reasoning-effort :high}).
-        let reasoning_effort = opts.as_ref().and_then(|o| o.opt_name("reasoning-effort"));
+        let resolved = resolve_agent_run_overrides(&agent, opts.as_deref())?;
 
         // ── Phase 1: :session input — seed history from a prior Conversation ──
         // When :session is a Conversation value, extract its messages as the initial
@@ -2204,23 +2518,29 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
         // `UsageScope::Drop` folds this leaf's tally into the parent's before restoring it.
         let _usage_scope = open_usage_scope();
 
-        let (result, final_messages) = run_tool_loop(
+        let session_model = resolved.model.clone();
+        let outcome = run_tool_loop(
             ctx,
             messages,
-            agent.model.clone(),
-            Some(4096),
-            None,
+            resolved.model,
+            resolved.max_tokens,
+            resolved.temperature,
             system,
-            reasoning_effort,
+            resolved.reasoning_effort,
+            resolved.timeout_ms,
+            resolved.on_max_tokens,
             &agent.tools,
             &tool_schemas,
-            agent.max_turns,
+            resolved.max_rounds,
             on_tool_call.as_ref(),
             authorize_tool_call.as_ref(),
             on_text.as_ref(),
             Some(&agent.name),
             conv_scope,
         )?;
+        let result = outcome.content;
+        let final_messages = outcome.messages;
+        let stop_reason = outcome.stop_reason;
 
         // ── :memory post-run: append new turns back into the memory thread ────
         // Append turns from pre_user_count onward (user turn + new assistant turns).
@@ -2257,7 +2577,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
                         images: Vec::new(),
                     })
                     .collect(),
-                model: agent.model.clone(),
+                model: session_model,
                 metadata: meta,
             };
             let mut map = BTreeMap::new();
@@ -2271,6 +2591,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
                 Value::keyword("usage"),
                 agent_usage_value(&_usage_scope.usage()),
             );
+            map.insert(Value::keyword("stop-reason"), Value::keyword(&stop_reason));
             Ok(Value::map(map))
         } else {
             // 2-arg form: return string (backward compat)
@@ -2425,41 +2746,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
             return Err(SemaError::arity("agent", "1", args.len()));
         }
         let opts = args.map_at(0, "agent")?;
-        let system = opts
-            .get(&Value::keyword("system"))
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_default();
-        let tools = opts
-            .get(&Value::keyword("tools"))
-            .map(|v| {
-                if let Some(l) = v.as_list() {
-                    l.to_vec()
-                } else if let Some(v) = v.as_vector() {
-                    v.to_vec()
-                } else {
-                    vec![]
-                }
-            })
-            .unwrap_or_default();
-        let max_turns = opts
-            .get(&Value::keyword("max-turns"))
-            .and_then(|v| v.as_int())
-            .unwrap_or(10) as usize;
-        let model = opts
-            .get(&Value::keyword("model"))
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_default();
-        let name = opts
-            .get(&Value::keyword("name"))
-            .and_then(|v| v.as_str().map(|s| s.to_string()))
-            .unwrap_or_default();
-        Ok(Value::agent(Agent {
-            name,
-            system,
-            tools,
-            max_turns,
-            model,
-        }))
+        Ok(Value::agent(Agent::from_options(None, &opts)?))
     });
 
     // Agent accessor functions
@@ -2511,6 +2798,18 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
             .as_agent_rc()
             .ok_or_else(|| SemaError::type_error("agent", args[0].type_name()))?;
         Ok(Value::int(a.max_turns as i64))
+    });
+
+    register_fn(env, "agent/max-tokens", |args| {
+        if args.len() != 1 {
+            return Err(SemaError::arity("agent/max-tokens", "1", args.len()));
+        }
+        let a = args[0]
+            .as_agent_rc()
+            .ok_or_else(|| SemaError::type_error("agent", args[0].type_name()))?;
+        Ok(a.max_tokens
+            .map(|n| Value::int(n as i64))
+            .unwrap_or_else(Value::nil))
     });
 
     // (tool/invoke tool args) — direct invocation of a deftool handler, without

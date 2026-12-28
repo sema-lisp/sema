@@ -40,6 +40,7 @@ fn parse_tool_calls(message: &serde_json::Value) -> Vec<ToolCall> {
                 name,
                 arguments,
                 thought_signature: None,
+                arguments_truncated: false,
             })
         })
         .collect()
@@ -192,9 +193,7 @@ impl OllamaProvider {
 
         let body = chat_body(&request, &model, false);
 
-        let resp = self
-            .client
-            .post(&url)
+        let resp = crate::http::with_timeout(self.client.post(&url), request.timeout_ms)
             .header("Content-Type", "application/json")
             .json(&body)
             .send()
@@ -219,11 +218,8 @@ impl OllamaProvider {
             .map(parse_tool_calls)
             .unwrap_or_default();
 
-        let stop_reason = if tool_calls.is_empty() {
-            "stop"
-        } else {
-            "tool_use"
-        };
+        let done_reason = api_resp.get("done_reason").and_then(|v| v.as_str());
+        let stop_reason = resolve_ollama_stop_reason(done_reason, &tool_calls);
 
         let mut usage = Usage {
             model: model.clone(),
@@ -237,7 +233,7 @@ impl OllamaProvider {
             model,
             tool_calls,
             usage,
-            stop_reason: Some(stop_reason.to_string()),
+            stop_reason: Some(stop_reason),
         })
     }
 
@@ -251,9 +247,7 @@ impl OllamaProvider {
 
         let body = chat_body(&request, &model, true);
 
-        let resp = self
-            .client
-            .post(&url)
+        let resp = crate::http::with_timeout(self.client.post(&url), request.timeout_ms)
             .header("Content-Type", "application/json")
             .json(&body)
             .send()
@@ -268,6 +262,7 @@ impl OllamaProvider {
             ..Default::default()
         };
         let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let mut done_reason: Option<String> = None;
 
         crate::ndjson::parse_ndjson_stream(resp, |json| {
             // Extract content delta
@@ -278,9 +273,12 @@ impl OllamaProvider {
                 }
             }
 
-            // Check if done — final chunk has usage info and tool calls
+            // Check if done — final chunk has usage info, done_reason, and tool calls
             if let Some(true) = json.get("done").and_then(|v| v.as_bool()) {
                 usage.merge_json(json, &USAGE_FIELDS);
+                if let Some(reason) = json.get("done_reason").and_then(|v| v.as_str()) {
+                    done_reason = Some(reason.to_string());
+                }
 
                 // Tool calls appear in the final message
                 if let Some(msg) = json.get("message") {
@@ -291,11 +289,7 @@ impl OllamaProvider {
         })
         .await?;
 
-        let stop_reason = if tool_calls.is_empty() {
-            "stop"
-        } else {
-            "tool_use"
-        };
+        let stop_reason = resolve_ollama_stop_reason(done_reason.as_deref(), &tool_calls);
 
         Ok(ChatResponse {
             content: full_content,
@@ -303,8 +297,24 @@ impl OllamaProvider {
             model,
             tool_calls,
             usage,
-            stop_reason: Some(stop_reason.to_string()),
+            stop_reason: Some(stop_reason),
         })
+    }
+}
+
+/// Map Ollama's `done_reason` + extracted tool calls to a canonical stop reason,
+/// preserving `"length"` truncation instead of overwriting it with `"stop"`.
+fn resolve_ollama_stop_reason(done_reason: Option<&str>, tool_calls: &[ToolCall]) -> String {
+    match done_reason {
+        Some("length") => "length".to_string(),
+        Some("stop") | None => {
+            if tool_calls.is_empty() {
+                "stop".to_string()
+            } else {
+                "tool_use".to_string()
+            }
+        }
+        Some(other) => other.to_string(),
     }
 }
 
@@ -447,4 +457,36 @@ fn normalize_host(host: &str) -> Result<String, LlmError> {
             .map_err(|_| LlmError::Config("invalid Ollama port".to_string()))?;
     }
     Ok(url.as_str().trim_end_matches('/').to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ChatMessage;
+
+    #[test]
+    fn resolve_ollama_stop_reason_preserves_length() {
+        assert_eq!(resolve_ollama_stop_reason(Some("length"), &[]), "length");
+        assert_eq!(resolve_ollama_stop_reason(Some("stop"), &[]), "stop");
+        assert_eq!(resolve_ollama_stop_reason(None, &[]), "stop");
+        let tc = ToolCall {
+            id: "ollama-call-0".into(),
+            name: "echo".into(),
+            arguments: serde_json::json!({}),
+            thought_signature: None,
+            arguments_truncated: false,
+        };
+        assert_eq!(
+            resolve_ollama_stop_reason(Some("stop"), &[tc.clone()]),
+            "tool_use"
+        );
+        assert_eq!(resolve_ollama_stop_reason(Some("length"), &[tc]), "length");
+    }
+
+    #[test]
+    fn unset_max_tokens_omits_num_predict() {
+        let req = ChatRequest::new("gemma4".into(), vec![ChatMessage::new("user", "hi")]);
+        let body = chat_body(&req, "gemma4", false);
+        assert!(body.pointer("/options/num_predict").is_none());
+    }
 }

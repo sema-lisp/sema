@@ -407,12 +407,23 @@ impl OpenAiProvider {
             .as_ref()
             .map(|tcs| {
                 tcs.iter()
-                    .map(|tc| ToolCall {
-                        id: tc.id.clone(),
-                        name: tc.function.name.clone(),
-                        arguments: serde_json::from_str(&tc.function.arguments)
-                            .unwrap_or(serde_json::Value::Object(serde_json::Map::new())),
-                        thought_signature: None,
+                    .map(|tc| {
+                        let trimmed = tc.function.arguments.trim();
+                        let (arguments, arguments_truncated) = if trimmed.is_empty() {
+                            (serde_json::Value::Object(serde_json::Map::new()), false)
+                        } else {
+                            match serde_json::from_str(trimmed) {
+                                Ok(val) => (val, false),
+                                Err(_) => (serde_json::Value::Object(serde_json::Map::new()), true),
+                            }
+                        };
+                        ToolCall {
+                            id: tc.id.clone(),
+                            name: tc.function.name.clone(),
+                            arguments,
+                            thought_signature: None,
+                            arguments_truncated,
+                        }
                     })
                     .collect()
             })
@@ -1101,6 +1112,7 @@ mod tests {
                         name: "get_weather".into(),
                         arguments: serde_json::json!({"city": "Oslo"}),
                         thought_signature: None,
+                        arguments_truncated: false,
                     }],
                 ),
                 ChatMessage::tool_result("call_1", "get_weather", "sunny"),
@@ -1149,6 +1161,7 @@ mod tests {
                         name: "get_weather".into(),
                         arguments: serde_json::json!({"city": "Oslo"}),
                         thought_signature: None,
+                        arguments_truncated: false,
                     }],
                 ),
                 ChatMessage::tool_result("VvvODy9mT", "get_weather", "sunny"),
@@ -1163,5 +1176,24 @@ mod tests {
             .expect("tool result message present");
         assert_eq!(tool.tool_call_id.as_deref(), Some("VvvODy9mT"));
         assert_eq!(tool.name.as_deref(), Some("get_weather"));
+    }
+
+    #[test]
+    fn unset_max_tokens_omits_wire_fields() {
+        let req = ChatRequest::new("gpt-5.4-mini".into(), vec![ChatMessage::new("user", "hi")]);
+        assert_eq!(req.max_tokens, None);
+
+        let official = OpenAiProvider::new("k".into(), None, None).unwrap();
+        let body = official.build_request_body(&req);
+        let json = serde_json::to_value(&body).unwrap();
+        assert!(json.get("max_tokens").is_none());
+        assert!(json.get("max_completion_tokens").is_none());
+
+        let compat =
+            OpenAiProvider::new("k".into(), Some("http://localhost:1234/v1".into()), None).unwrap();
+        let body = compat.build_request_body(&req);
+        let json = serde_json::to_value(&body).unwrap();
+        assert!(json.get("max_tokens").is_none());
+        assert!(json.get("max_completion_tokens").is_none());
     }
 }

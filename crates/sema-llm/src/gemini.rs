@@ -103,12 +103,16 @@ impl GeminiProvider {
         };
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut tool_call_idx = 0usize;
+        let mut finish_reason_str: Option<String> = None;
 
         crate::sse::parse_sse_stream(resp, |data| {
             if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) {
                 // Extract text and functionCall from candidates
                 if let Some(candidates) = chunk.get("candidates").and_then(|c| c.as_array()) {
                     for candidate in candidates {
+                        if let Some(fr) = candidate.get("finishReason").and_then(|f| f.as_str()) {
+                            finish_reason_str = Some(fr.to_string());
+                        }
                         if let Some(parts) = candidate
                             .pointer("/content/parts")
                             .and_then(|p| p.as_array())
@@ -138,6 +142,7 @@ impl GeminiProvider {
                                             .get("thoughtSignature")
                                             .and_then(|s| s.as_str())
                                             .map(|s| s.to_string()),
+                                        arguments_truncated: false,
                                     });
                                     tool_call_idx += 1;
                                 }
@@ -153,11 +158,7 @@ impl GeminiProvider {
         })
         .await?;
 
-        let stop_reason = if tool_calls.is_empty() {
-            Some("stop".to_string())
-        } else {
-            Some("tool_use".to_string())
-        };
+        let stop_reason = resolve_gemini_stop_reason(finish_reason_str.as_deref(), &tool_calls);
 
         Ok(ChatResponse {
             content: full_content,
@@ -339,6 +340,7 @@ impl GeminiProvider {
                                     .get("thoughtSignature")
                                     .and_then(|s| s.as_str())
                                     .map(|s| s.to_string()),
+                                arguments_truncated: false,
                             });
                             tool_call_idx += 1;
                         }
@@ -381,11 +383,7 @@ impl GeminiProvider {
             });
         }
 
-        let stop_reason = if tool_calls.is_empty() {
-            Some("stop".to_string())
-        } else {
-            Some("tool_use".to_string())
-        };
+        let stop_reason = resolve_gemini_stop_reason(finish_reason_str.as_deref(), &tool_calls);
 
         Ok(ChatResponse {
             content,
@@ -395,6 +393,25 @@ impl GeminiProvider {
             usage,
             stop_reason,
         })
+    }
+}
+
+/// Map Gemini's candidate `finishReason` + extracted tool calls to a canonical
+/// `ChatResponse.stop_reason`, preserving truncation (`MAX_TOKENS`) and safety stops.
+fn resolve_gemini_stop_reason(
+    finish_reason: Option<&str>,
+    tool_calls: &[ToolCall],
+) -> Option<String> {
+    match finish_reason {
+        Some("MAX_TOKENS") => Some("MAX_TOKENS".to_string()),
+        Some("STOP") | None => {
+            if tool_calls.is_empty() {
+                Some("stop".to_string())
+            } else {
+                Some("tool_use".to_string())
+            }
+        }
+        Some(other) => Some(other.to_string()),
     }
 }
 
@@ -521,6 +538,7 @@ mod tests {
                     name: "note".into(),
                     arguments: serde_json::json!({"text": "alpha"}),
                     thought_signature: Some("sig-abc".into()),
+                    arguments_truncated: false,
                 },
                 // A call without a signature (e.g. from an older cassette) must
                 // serialize WITHOUT the key, not with null.
@@ -529,6 +547,7 @@ mod tests {
                     name: "note".into(),
                     arguments: serde_json::json!({"text": "beta"}),
                     thought_signature: None,
+                    arguments_truncated: false,
                 },
             ],
         ));
@@ -546,5 +565,36 @@ mod tests {
             "absent signature must serialize without the key"
         );
         assert_eq!(parts[0]["functionCall"]["name"], "note");
+    }
+
+    #[test]
+    fn parse_response_preserves_max_tokens_stop_reason() {
+        let provider =
+            GeminiProvider::new("test-key".to_string(), Some("gemini-2.5-flash".into())).unwrap();
+        let raw = serde_json::json!({
+            "candidates": [{
+                "finishReason": "MAX_TOKENS",
+                "content": { "parts": [{ "text": "partial output" }] }
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 50,
+                "candidatesTokenCount": 100
+            }
+        });
+        let resp = provider.parse_response(&raw, "gemini-2.5-flash").unwrap();
+        assert_eq!(resp.content, "partial output");
+        assert_eq!(resp.stop_reason.as_deref(), Some("MAX_TOKENS"));
+    }
+
+    #[test]
+    fn unset_max_tokens_omits_max_output_tokens() {
+        let provider =
+            GeminiProvider::new("test-key".to_string(), Some("gemini-2.5-flash".into())).unwrap();
+        let req = ChatRequest::new(
+            "gemini-2.5-flash".to_string(),
+            vec![crate::types::ChatMessage::new("user", "hi")],
+        );
+        let body = provider.build_request_body(&req);
+        assert!(body.pointer("/generationConfig/maxOutputTokens").is_none());
     }
 }

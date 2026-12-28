@@ -190,6 +190,11 @@ pub struct ToolCall {
     /// so cassette tapes recorded before this field replay unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thought_signature: Option<String>,
+    /// True when the provider returned malformed/incomplete JSON arguments
+    /// (for example when output hit `max_tokens` mid-tool-call). The agent loop
+    /// must not execute a truncated call; it returns a recovery error to the model.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub arguments_truncated: bool,
 }
 
 /// A tool call whose arguments are still streaming in (OpenAI `tool_calls`
@@ -205,22 +210,37 @@ pub struct PartialToolCall {
 
 impl PartialToolCall {
     /// Parse the accumulated arguments into a [`ToolCall`], falling back to
-    /// `{}` when the arguments are empty or not valid JSON (a truncated
-    /// stream must not fail the whole response).
+    /// `{}` and setting `arguments_truncated = true` when non-empty arguments
+    /// fail to parse as JSON (so a truncated stream does not fail decoding,
+    /// while the agent loop can refuse to execute the partial call).
     pub fn finish(self) -> ToolCall {
         let partial = self;
-        let arguments = if partial.args.trim().is_empty() {
-            serde_json::json!({})
+        let trimmed = partial.args.trim();
+        let (arguments, arguments_truncated) = if trimmed.is_empty() {
+            (serde_json::json!({}), false)
         } else {
-            serde_json::from_str(&partial.args).unwrap_or_else(|_| serde_json::json!({}))
+            match serde_json::from_str(trimmed) {
+                Ok(val) => (val, false),
+                Err(_) => (serde_json::json!({}), true),
+            }
         };
         ToolCall {
             id: partial.id,
             name: partial.name,
             arguments,
             thought_signature: None,
+            arguments_truncated,
         }
     }
+}
+
+/// True when a provider `stop_reason` / `finish_reason` indicates the response
+/// was truncated at the output token limit.
+pub fn is_max_tokens_stop(stop_reason: Option<&str>) -> bool {
+    matches!(
+        stop_reason,
+        Some("max_tokens" | "length" | "MAX_TOKENS" | "max_output_tokens")
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -249,7 +269,7 @@ impl ChatRequest {
         ChatRequest {
             model,
             messages,
-            max_tokens: Some(4096),
+            max_tokens: None,
             temperature: None,
             system: None,
             tools: Vec::new(),
@@ -586,7 +606,7 @@ mod tests {
     fn chat_request_defaults() {
         let req = ChatRequest::new("model".into(), vec![]);
         assert_eq!(req.model, "model");
-        assert_eq!(req.max_tokens, Some(4096));
+        assert_eq!(req.max_tokens, None);
         assert!(req.temperature.is_none());
         assert!(req.system.is_none());
         assert!(req.tools.is_empty());
@@ -646,6 +666,7 @@ mod tests {
                 name: "get_weather".into(),
                 arguments: serde_json::json!({}),
                 thought_signature: None,
+                arguments_truncated: false,
             }],
         );
         assert!(matches!(
@@ -699,8 +720,9 @@ mod tests {
         assert_eq!(done.id, "c1");
         assert_eq!(done.name, "f");
         assert_eq!(done.arguments, serde_json::json!({"a":1}));
+        assert!(!done.arguments_truncated);
 
-        // Empty / whitespace-only arguments fall back to {}.
+        // Empty / whitespace-only arguments fall back to {} without flagging truncation.
         let empty = PartialToolCall {
             id: "c2".into(),
             name: "g".into(),
@@ -708,8 +730,9 @@ mod tests {
         }
         .finish();
         assert_eq!(empty.arguments, serde_json::json!({}));
+        assert!(!empty.arguments_truncated);
 
-        // Truncated (invalid) JSON also falls back to {}, not an error.
+        // Truncated (invalid) JSON falls back to {} and marks arguments_truncated.
         let trunc = PartialToolCall {
             id: "c3".into(),
             name: "h".into(),
@@ -717,5 +740,18 @@ mod tests {
         }
         .finish();
         assert_eq!(trunc.arguments, serde_json::json!({}));
+        assert!(trunc.arguments_truncated);
+    }
+
+    #[test]
+    fn is_max_tokens_stop_matches_provider_variants() {
+        assert!(is_max_tokens_stop(Some("max_tokens")));
+        assert!(is_max_tokens_stop(Some("length")));
+        assert!(is_max_tokens_stop(Some("MAX_TOKENS")));
+        assert!(is_max_tokens_stop(Some("max_output_tokens")));
+        assert!(!is_max_tokens_stop(Some("end_turn")));
+        assert!(!is_max_tokens_stop(Some("stop")));
+        assert!(!is_max_tokens_stop(Some("tool_use")));
+        assert!(!is_max_tokens_stop(None));
     }
 }

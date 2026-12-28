@@ -199,6 +199,10 @@ pub(super) struct ExtractConfig {
     pub(super) schema_desc: String,
     pub(super) system: String,
     pub(super) model: String,
+    pub(super) max_tokens: Option<u32>,
+    pub(super) temperature: Option<f64>,
+    pub(super) reasoning_effort: Option<String>,
+    pub(super) timeout_ms: Option<u64>,
     pub(super) messages: Vec<ChatMessage>,
     pub(super) validate: bool,
     pub(super) max_retries: u32,
@@ -212,6 +216,10 @@ pub(super) fn extract_reask_request(
 ) -> ChatRequest {
     let mut request = ChatRequest::new(cfg.model.clone(), cfg.messages.clone());
     request.json_mode = true;
+    request.max_tokens = cfg.max_tokens;
+    request.temperature = cfg.temperature;
+    request.reasoning_effort = cfg.reasoning_effort.clone();
+    request.timeout_ms = cfg.timeout_ms;
     request.system = Some(if cfg.reask {
         format_reask_prompt(
             last_response_content,
@@ -549,12 +557,18 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
         let messages = vec![ChatMessage::new("user", text)];
 
         let mut model = String::new();
+        let mut max_tokens = None;
+        let mut temperature = None;
+        let mut reasoning_effort = None;
         let mut validate = true;
         let mut max_retries: u32 = 2;
         let mut reask = true;
         if let Some(opts_val) = args.get(2) {
             if let Some(opts) = opts_val.as_map_rc() {
                 model = opts.opt_str("model").unwrap_or_default();
+                max_tokens = parse_opt_max_tokens(&opts)?.flatten();
+                temperature = opts.opt_f64("temperature");
+                reasoning_effort = opts.opt_name("reasoning-effort");
                 if let Some(v) = opts.get(&Value::keyword("validate")) {
                     validate = v.is_truthy();
                 }
@@ -566,17 +580,26 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
                 }
             }
         }
+        let timeout_ms = opt_timeout_ms(args.get(2));
 
         // Attempt 0: the initial extraction request.
         let mut request = ChatRequest::new(model.clone(), messages.clone());
         request.json_mode = true;
         request.system = Some(system.clone());
+        request.max_tokens = max_tokens;
+        request.temperature = temperature;
+        request.reasoning_effort = reasoning_effort.clone();
+        request.timeout_ms = timeout_ms;
 
         let cfg = ExtractConfig {
             schema,
             schema_desc,
             system,
             model,
+            max_tokens,
+            temperature,
+            reasoning_effort,
+            timeout_ms,
             messages,
             validate,
             max_retries,
@@ -657,15 +680,25 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
             )];
 
             let mut model = String::new();
+            let mut max_tokens = None;
+            let mut temperature = None;
+            let mut reasoning_effort = None;
             if let Some(opts_val) = args.get(2) {
                 if let Some(opts) = opts_val.as_map_rc() {
                     model = opts.opt_str("model").unwrap_or_default();
+                    max_tokens = parse_opt_max_tokens(&opts)?.flatten();
+                    temperature = opts.opt_f64("temperature");
+                    reasoning_effort = opts.opt_name("reasoning-effort");
                 }
             }
 
             let mut request = ChatRequest::new(model, messages);
             request.system = Some(system);
             request.json_mode = true;
+            request.max_tokens = max_tokens;
+            request.temperature = temperature;
+            request.reasoning_effort = reasoning_effort;
+            request.timeout_ms = opt_timeout_ms(args.get(2));
 
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -712,14 +745,24 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
         let messages = vec![ChatMessage::new("user", text)];
 
         let mut model = String::new();
+        let mut max_tokens = None;
+        let mut temperature = None;
+        let mut reasoning_effort = None;
         if let Some(opts_val) = args.get(2) {
             if let Some(opts) = opts_val.as_map_rc() {
                 model = opts.opt_str("model").unwrap_or_default();
+                max_tokens = parse_opt_max_tokens(&opts)?.flatten();
+                temperature = opts.opt_f64("temperature");
+                reasoning_effort = opts.opt_name("reasoning-effort");
             }
         }
 
         let mut request = ChatRequest::new(model, messages);
         request.system = Some(system);
+        request.max_tokens = max_tokens;
+        request.temperature = temperature;
+        request.reasoning_effort = reasoning_effort;
+        request.timeout_ms = opt_timeout_ms(args.get(2));
 
         // Shape the response into a category keyword (if it matched a keyword in the
         // original list) or string. Shared by the sync and async paths.

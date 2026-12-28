@@ -1,12 +1,22 @@
 ---
 name: "defagent"
 module: "special-forms"
-syntax: "(defagent name {:system \"...\" :tools [...] :model \"...\" :max-turns N})"
+syntax: "(defagent name {:system \"...\" :tools [...] :model \"...\" :max-turns N :max-tokens N})"
 ---
 
-Define an LLM agent. The `name` must be a symbol. The second argument is an options map that configures the agent. The `:system` key provides the system prompt string that sets the agent's behavior. The `:tools` key is a vector or list of tool values created with `deftool`, which the agent can invoke during a conversation. The `:model` key specifies which LLM model to use (e.g., `"claude-sonnet"` or `"gpt-4"`). The `:max-turns` key controls the maximum number of agent-tool interaction rounds and defaults to `10`.
+Define an LLM agent. The `name` must be a symbol. The second argument is an options map that configures the agent:
 
-The agent value is bound to `name` in the current environment and is also returned by the form. You can inspect an agent with accessor functions: `agent/name`, `agent/system`, `agent/tools`, `agent/model`, and `agent/max-turns`. Use `agent?` to check if a value is an agent.
+- `:system` — system prompt string
+- `:tools` — vector or list of tool values created with `deftool`
+- `:model` — model id string (omit to use the default provider model)
+- `:max-turns` — maximum number of tool-execution rounds (default `10`)
+- `:max-tokens` — optional positive integer output token cap per turn (default unset)
+- `:temperature` — optional sampling temperature number
+- `:reasoning-effort` — optional reasoning tier (`:none`, `:minimal`, `:low`, `:medium`, `:high`, `:xhigh`)
+- `:timeout` — optional per-request timeout in milliseconds
+- `:on-max-tokens` — behavior when a plain-text reply hits `max_tokens`: `:return` (default), `:continue`, or `:error`
+
+The agent value is bound to `name` in the current environment and is also returned by the form. You can inspect an agent with accessor functions: `agent/name`, `agent/system`, `agent/tools`, `agent/model`, `agent/max-turns`, and `agent/max-tokens`. Use `agent?` to check if a value is an agent.
 
 ```sema
 (defagent greeter

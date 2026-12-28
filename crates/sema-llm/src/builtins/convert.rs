@@ -96,6 +96,7 @@ pub(super) fn sema_list_to_chat_messages(val: &Value) -> Result<Vec<ChatMessage>
                             .get(&Value::keyword("thought-signature"))
                             .and_then(|v| v.as_str())
                             .map(|s| s.to_string()),
+                        arguments_truncated: false,
                     })
                 })
                 .collect();

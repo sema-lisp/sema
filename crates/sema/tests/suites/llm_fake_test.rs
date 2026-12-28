@@ -1606,11 +1606,11 @@ fn agent_run_counts_a_zero_usage_provider_round_as_a_call() {
     );
 }
 
-/// `Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8` costs $0.20/M input tokens at the
-/// canonical price and $2.00/M as served by `togetherai` (`pricing-data.json`).
+/// `Qwen/Qwen3.5-9B` costs $0.10/M input tokens at the canonical price and
+/// $0.17/M as served by `togetherai` (`pricing-data.json`).
 fn togetherai_batch_fake() -> FakeProvider {
     FakeProvider::builder("togetherai")
-        .model("Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8")
+        .model("Qwen/Qwen3.5-9B")
         .reply_with_usage("a", 1_000_000, 0)
         .reply_with_usage("b", 1_000_000, 0)
         .build()
@@ -1618,7 +1618,7 @@ fn togetherai_batch_fake() -> FakeProvider {
 
 const BATCH_COST_SRC: &str = r#"
     (begin
-      (llm/batch ["p1" "p2"] {:model "Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8"})
+      (llm/batch ["p1" "p2"] {:model "Qwen/Qwen3.5-9B"})
       (:cost-usd (llm/session-usage)))
 "#;
 
@@ -1628,8 +1628,8 @@ fn runtime_llm_batch_prices_each_result_as_served_by_the_batch_provider() {
     let cost = result.expect("batch succeeds").as_float().expect("cost");
     assert_eq!(recorder.call_count(), 2);
     assert!(
-        (cost - 4.0).abs() < 1e-9,
-        "two results at the togetherai price ($2.00 each), got {cost}"
+        (cost - 0.34).abs() < 1e-9,
+        "two results at the togetherai price ($0.17 each), got {cost}"
     );
 }
 
@@ -1647,7 +1647,332 @@ fn host_llm_batch_prices_each_result_as_served_by_the_batch_provider() {
     let cost = value.as_float().expect("cost");
     assert_eq!(recorder.call_count(), 2);
     assert!(
-        (cost - 4.0).abs() < 1e-9,
-        "two results at the togetherai price ($2.00 each), got {cost}"
+        (cost - 0.34).abs() < 1e-9,
+        "two results at the togetherai price ($0.17 each), got {cost}"
     );
+}
+
+// ── Issue #206: max-tokens defaults, agent config, stop-reason, truncation ────
+
+#[test]
+fn agent_run_defaults_max_tokens_to_none_and_honors_overrides() {
+    let fake = FakeProvider::builder("fake")
+        .model("fake-model")
+        .reply("r1")
+        .reply("r2")
+        .reply("r3")
+        .reply("r4")
+        .reply("r5")
+        .build();
+    let src = r#"
+        (defagent default-bot {:model "m-default"})
+        (defagent tuned-bot {:model "m-tuned"
+                             :max-tokens 16384
+                             :temperature 0.3
+                             :reasoning-effort :medium
+                             :timeout 45000})
+        (define anon-bot (agent {:model "m-anon" :max-tokens 12000}))
+        (list
+          (agent/max-tokens default-bot)
+          (agent/max-tokens tuned-bot)
+          (agent/max-tokens anon-bot)
+          (agent/run default-bot "p1")
+          (agent/run tuned-bot "p2")
+          (:response (agent/run tuned-bot "p3"
+            {:model "m-override"
+             :max-tokens 32768
+             :temperature 0.1
+             :reasoning-effort :high
+             :timeout 90000}))
+          (:response (agent/run tuned-bot "p4" {:max-tokens nil}))
+          (agent/run anon-bot "p5"))
+    "#;
+    let (result, recorder) = eval_with_fake(src, fake);
+    let list = result.expect("agent/run overrides succeed");
+    let items = list.as_seq().expect("list");
+    assert!(items[0].is_nil());
+    assert_eq!(items[1].as_int(), Some(16384));
+    assert_eq!(items[2].as_int(), Some(12000));
+
+    let reqs = recorder.requests();
+    assert_eq!(reqs.len(), 5);
+
+    // 1: default-bot sends max_tokens: None
+    assert_eq!(reqs[0].model, "m-default");
+    assert_eq!(reqs[0].max_tokens, None);
+    assert_eq!(reqs[0].temperature, None);
+    assert_eq!(reqs[0].reasoning_effort, None);
+    assert_eq!(reqs[0].timeout_ms, None);
+
+    // 2: tuned-bot inherits its defagent settings
+    assert_eq!(reqs[1].model, "m-tuned");
+    assert_eq!(reqs[1].max_tokens, Some(16384));
+    assert_eq!(reqs[1].temperature, Some(0.3));
+    assert_eq!(reqs[1].reasoning_effort.as_deref(), Some("medium"));
+    assert_eq!(reqs[1].timeout_ms, Some(45000));
+
+    // 3: agent/run opts override defagent settings
+    assert_eq!(reqs[2].model, "m-override");
+    assert_eq!(reqs[2].max_tokens, Some(32768));
+    assert_eq!(reqs[2].temperature, Some(0.1));
+    assert_eq!(reqs[2].reasoning_effort.as_deref(), Some("high"));
+    assert_eq!(reqs[2].timeout_ms, Some(90000));
+
+    // 4: explicit {:max-tokens nil} clears the agent cap back to None
+    assert_eq!(reqs[3].max_tokens, None);
+
+    // 5: anonymous (agent {...}) honors :max-tokens
+    assert_eq!(reqs[4].model, "m-anon");
+    assert_eq!(reqs[4].max_tokens, Some(12000));
+}
+
+#[test]
+fn agent_rejects_invalid_max_tokens_and_on_max_tokens() {
+    for src in [
+        r#"(defagent b {:max-tokens 0})"#,
+        r#"(defagent b {:max-tokens -10})"#,
+        r#"(defagent b {:on-max-tokens :invalid})"#,
+        r#"(agent {:max-tokens 0})"#,
+        r#"(defagent b {}) (agent/run b "hi" {:max-tokens 0})"#,
+        r#"(defagent b {}) (agent/run b "hi" {:on-max-tokens :bogus})"#,
+    ] {
+        let fake = FakeProvider::builder("fake").reply("unused").build();
+        let (result, _) = eval_with_fake(src, fake);
+        assert!(result.is_err(), "expected error for: {src}");
+    }
+}
+
+#[test]
+fn agent_run_reports_stop_reason_for_end_turn_max_tokens_and_max_turns() {
+    let fake = FakeProvider::builder("fake")
+        .model("fake-model")
+        .reply("complete")
+        .reply_with_stop_reason("cut off", "max_tokens")
+        .tool_call("c1", "ping", serde_json::json!({}))
+        .build();
+    let src = r#"
+        (deftool ping "Ping" {} (lambda () "pong"))
+        (defagent bot {:model "fake-model" :tools [ping] :max-turns 1})
+        (list
+          (:stop-reason (agent/run bot "normal" {}))
+          (let ((r (agent/run bot "truncated" {})))
+            (list (:response r) (:stop-reason r)))
+          (:stop-reason (agent/run bot "loop" {})))
+    "#;
+    let (result, _) = eval_with_fake(src, fake);
+    let items = result.expect("runs succeed");
+    let seq = items.as_seq().expect("list");
+    assert_eq!(seq[0].as_keyword().as_deref(), Some("end-turn"));
+    let trunc = seq[1].as_seq().expect("pair");
+    assert_eq!(trunc[0].as_str(), Some("cut off"));
+    assert_eq!(trunc[1].as_keyword().as_deref(), Some("max-tokens"));
+    assert_eq!(seq[2].as_keyword().as_deref(), Some("max-turns"));
+}
+
+#[test]
+fn agent_run_on_max_tokens_error_and_continue_cooperative_and_blocking() {
+    // 1. :on-max-tokens :error raises an LLM error (cooperative)
+    let fake_err = FakeProvider::builder("fake")
+        .reply_with_stop_reason("half", "max_tokens")
+        .build();
+    let err_src = r#"
+        (defagent bot {:model "fake-model" :on-max-tokens :error})
+        (agent/run bot "go" {})
+    "#;
+    let (res, _) = eval_with_fake(err_src, fake_err);
+    let err_msg = res.expect_err("expected truncation error").to_string();
+    assert!(
+        err_msg.contains("truncated"),
+        "expected truncation error message, got: {err_msg}"
+    );
+
+    // 2. :on-max-tokens :continue stitches partial chunks until end_turn (cooperative)
+    let fake_cont = FakeProvider::builder("fake")
+        .reply_with_stop_reason("Hello, ", "max_tokens")
+        .reply_with_stop_reason("world!", "end_turn")
+        .build();
+    let cont_src = r#"
+        (defagent bot {:model "fake-model" :max-turns 1})
+        (let ((r (agent/run bot "write" {:on-max-tokens :continue})))
+          (list (:response r) (:stop-reason r)))
+    "#;
+    let (res, rec) = eval_with_fake(cont_src, fake_cont);
+    let pair = res.expect("continuation succeeds");
+    let items = pair.as_seq().expect("pair");
+    assert_eq!(items[0].as_str(), Some("Hello, world!"));
+    assert_eq!(items[1].as_keyword().as_deref(), Some("end-turn"));
+    assert_eq!(rec.call_count(), 2);
+
+    // 3. :on-max-tokens :continue caps at 3 continuations (4 total calls) and keeps :max-tokens
+    let fake_cap = FakeProvider::builder("fake")
+        .reply_with_stop_reason("A", "max_tokens")
+        .reply_with_stop_reason("B", "max_tokens")
+        .reply_with_stop_reason("C", "max_tokens")
+        .reply_with_stop_reason("D", "max_tokens")
+        .build();
+    let (res, rec) = eval_with_fake(cont_src, fake_cap);
+    let pair = res.expect("capped continuation returns partial");
+    let items = pair.as_seq().expect("pair");
+    assert_eq!(items[0].as_str(), Some("ABCD"));
+    assert_eq!(items[1].as_keyword().as_deref(), Some("max-tokens"));
+    assert_eq!(rec.call_count(), 4);
+
+    // 4. Blocking host path matches cooperative path for :continue and :error
+    let interp = Interpreter::new();
+    reset_runtime_state();
+    let fake_host = FakeProvider::builder("fake")
+        .reply_with_stop_reason("Host ", "length")
+        .reply_with_stop_reason("done", "stop")
+        .build();
+    register_test_provider(Box::new(fake_host));
+    let thunk = interp
+        .eval_str_compiled(&format!("(fn () {cont_src})"))
+        .expect("compile host thunk");
+    let host_res = sema_core::call_callback(&interp.ctx, &thunk, &[]).expect("host continue");
+    let host_items = host_res.as_seq().expect("host pair");
+    assert_eq!(host_items[0].as_str(), Some("Host done"));
+    assert_eq!(host_items[1].as_keyword().as_deref(), Some("end-turn"));
+}
+
+#[test]
+fn agent_run_truncated_tool_call_recovers_without_running_handler() {
+    let run_case = |cooperative: bool, stop_reason: &str, args_truncated: bool| {
+        let fake = FakeProvider::builder("fake")
+            .model("fake-model")
+            .tool_call_with_stop_reason(
+                "call_trunc",
+                "write-doc",
+                serde_json::json!({"path": "report.py"}),
+                stop_reason,
+                args_truncated,
+            )
+            .tool_call(
+                "call_ok",
+                "write-doc",
+                serde_json::json!({"path": "report.py", "content": "print(1)"}),
+            )
+            .reply("wrote report.py")
+            .build();
+        let src = r#"
+            (define calls 0)
+            (define auth-calls 0)
+            (deftool write-doc "Write file"
+              {:path {:type :string} :content {:type :string}}
+              (lambda (path content)
+                (set! calls (+ calls 1))
+                (str path ":" (string-length content))))
+            (defagent coder {:model "fake-model" :tools [write-doc] :max-tokens 4096 :max-turns 5})
+            (let ((r (agent/run coder "write report"
+                       {:authorize-tool-call (lambda (_c) (set! auth-calls (+ auth-calls 1)) :allow)})))
+              (list (:response r) (:stop-reason r) calls auth-calls))
+        "#;
+        let (res, rec) = if cooperative {
+            eval_with_fake(src, fake)
+        } else {
+            let interp = Interpreter::new();
+            reset_runtime_state();
+            let rec = fake.recorder();
+            register_test_provider(Box::new(fake));
+            let thunk = interp
+                .eval_str_compiled(&format!("(fn () {src})"))
+                .expect("compile host thunk");
+            let res = sema_core::call_callback(&interp.ctx, &thunk, &[]);
+            (res, rec)
+        };
+        let val = res.expect("agent recovers from truncated tool call");
+        let items = val.as_seq().expect("list");
+        assert_eq!(items[0].as_str(), Some("wrote report.py"));
+        assert_eq!(items[1].as_keyword().as_deref(), Some("end-turn"));
+        assert_eq!(
+            items[2].as_int(),
+            Some(1),
+            "handler runs only for complete call"
+        );
+        assert_eq!(
+            items[3].as_int(),
+            Some(1),
+            "authorizer is not invoked for truncated call"
+        );
+        let reqs = rec.requests();
+        assert_eq!(reqs.len(), 3);
+        let round2_tool_msg = reqs[1]
+            .messages
+            .iter()
+            .find(|m| m.role == "tool" && m.tool_call_id.as_deref() == Some("call_trunc"))
+            .expect("correlated truncation error tool result on round 2");
+        let err_text = round2_tool_msg.content.to_text();
+        assert!(
+            err_text.contains("truncated") && err_text.contains("4096"),
+            "expected clear truncation recovery message, got: {err_text}"
+        );
+    };
+
+    // Anthropic-style partial valid JSON with stop_reason="max_tokens" (cooperative + blocking)
+    run_case(true, "max_tokens", false);
+    run_case(false, "max_tokens", false);
+    // OpenAI-style malformed JSON args flagged by arguments_truncated=true
+    run_case(true, "tool_calls", true);
+    run_case(false, "tool_calls", true);
+}
+
+#[test]
+fn llm_model_info_returns_pricing_and_limits() {
+    let fake = FakeProvider::builder("fake").build();
+    let src = r#"
+        (let ((sonnet (llm/model-info "claude-sonnet-4-6"))
+              (gpt55 (llm/model-info :openai "gpt-5.5"))
+              (missing (llm/model-info "nonexistent-model-xyz")))
+          (list (:context-window sonnet)
+                (:output-limit sonnet)
+                (:cache-write-cost sonnet)
+                (:input-limit gpt55)
+                missing))
+    "#;
+    let (res, _) = eval_with_fake(src, fake);
+    let items = res.expect("llm/model-info succeeds");
+    let seq = items.as_seq().expect("list");
+    assert!(seq[0].as_int().unwrap_or(0) >= 200_000);
+    assert!(seq[1].as_int().unwrap_or(0) >= 64_000);
+    assert_eq!(seq[2].as_float(), Some(3.75));
+    assert_eq!(seq[3].as_int(), Some(922_000));
+    assert!(seq[4].is_nil());
+}
+
+#[test]
+fn cassette_replays_legacy_4096_entries_when_max_tokens_is_omitted() {
+    let dir = std::env::temp_dir().join(format!("sema-legacy-cassette-{}", std::process::id()));
+    let tape_path = dir.join("legacy.jsonl");
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Build a tape entry using the legacy key (explicit :max-tokens 4096).
+    let fake_record = FakeProvider::builder("fake")
+        .model("fake-model")
+        .reply("recorded-legacy")
+        .build();
+    let record_src = format!(
+        r#"(llm/with-cassette "{}" {{:mode :record}}
+             (fn () (llm/complete "hello legacy" {{:max-tokens 4096}})))"#,
+        tape_path.display()
+    );
+    let (rec_res, _) = eval_with_fake(&record_src, fake_record);
+    assert_eq!(
+        rec_res.expect("record succeeds").as_str(),
+        Some("recorded-legacy")
+    );
+
+    // Replay with max-tokens omitted (now None) in strict :replay mode — must hit legacy entry.
+    let fake_unused = FakeProvider::builder("fake").model("fake-model").build();
+    let replay_src = format!(
+        r#"(llm/with-cassette "{}" {{:mode :replay}}
+             (fn () (llm/complete "hello legacy")))"#,
+        tape_path.display()
+    );
+    let (rep_res, rep_rec) = eval_with_fake(&replay_src, fake_unused);
+    assert_eq!(
+        rep_res.expect("legacy replay succeeds").as_str(),
+        Some("recorded-legacy")
+    );
+    assert_eq!(rep_rec.call_count(), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

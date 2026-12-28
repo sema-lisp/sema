@@ -147,6 +147,26 @@ pub(super) fn cassette_decide(key: &str) -> Option<crate::cassette::Decision> {
     Some(decision)
 }
 
+/// Decide cassette action for `request`. When `request.max_tokens` is `None` and the
+/// canonical key misses in replay/auto mode, also probe the legacy `max_tokens: Some(4096)`
+/// key so tapes recorded before default `max_tokens` became `None` keep replaying.
+pub(super) fn cassette_decide_for_request(
+    scope: &CassetteScope,
+    request: &ChatRequest,
+) -> (String, crate::cassette::Decision) {
+    let key = compute_cache_key(request);
+    let decision = scope.borrow().decide(&key);
+    if request.max_tokens.is_none() && !matches!(decision, crate::cassette::Decision::Replay(_)) {
+        let mut legacy = request.clone();
+        legacy.max_tokens = Some(4096);
+        let legacy_key = compute_cache_key(&legacy);
+        if let crate::cassette::Decision::Replay(entry) = scope.borrow().decide(&legacy_key) {
+            return (legacy_key, crate::cassette::Decision::Replay(entry));
+        }
+    }
+    (key, decision)
+}
+
 pub(super) fn cassette_record(entry: crate::cassette::TapeEntry) {
     if let Some(scope) = current_cassette_scope() {
         scope.borrow_mut().record_entry(entry);

@@ -485,9 +485,17 @@ pub const PRELUDE: &str = r#"
                                     ((and (= (:event ev#) "end")
                                           (not (:error ev#)))
                                      (workflow/tool-result (:tool ev#)))))))
-               ;; validate the final text against `:schema` (no-op text passthrough when
-               ;; no schema). Shared by the `:agent` and `:tools` branches.
-               (let ((st-validate# (fn (txt# sch#)
+               ;; pick optional LLM call settings out of `st-opts0#` so caller-supplied
+               ;; `:max-tokens`, `:temperature`, `:reasoning-effort`, `:timeout`, etc.
+               ;; reach the underlying `agent/run`, `llm/chat`, `llm/extract`, or
+               ;; `llm/complete` call.
+               (let ((st-pick# (fn (base# ks#)
+                                 (foldl (fn (acc# k#)
+                                          (if (contains? st-opts0# k#)
+                                              (assoc acc# k# (get st-opts0# k#))
+                                              acc#))
+                                        base# ks#)))
+                     (st-validate# (fn (txt# sch#)
                                      (if (nil? sch#)
                                        txt#
                                        (let ((parsed# (try (json/decode txt#)
@@ -503,24 +511,40 @@ pub const PRELUDE: &str = r#"
                    ;; with opts returns {:response text :messages [...]}.
                    ((not (nil? st-agent#))
                     (st-validate#
-                      (:response (agent/run st-agent# st-prompt# {:on-tool-call st-on-tool#}))
+                      (:response (agent/run st-agent# st-prompt#
+                                   (st-pick# {:on-tool-call st-on-tool#}
+                                     '(:max-tokens :temperature :reasoning-effort :timeout
+                                       :on-max-tokens :max-turns))))
                       st-schema#))
                    ;; :tools branch — real run_tool_loop, one agent.tool_call per call.
                    ((not (nil? st-tools#))
                     (st-validate#
                       (llm/chat (prompt (user st-prompt#))
-                        {:tools st-tools# :on-tool-call st-on-tool#})
+                        (st-pick# {:tools st-tools# :on-tool-call st-on-tool#}
+                          '(:model :max-tokens :temperature :reasoning-effort :timeout
+                            :max-tool-rounds)))
                       st-schema#))
                    ;; :schema branch — typed extract, with :sema-form sentinel.
                    ;; :sema-form → parse the LLM's completion text as Sema source,
                    ;; returning a list of top-level forms via read-many. All other
                    ;; schema values go through the generic llm/extract path.
                    ((not (nil? st-schema#))
-                    (if (= st-schema# :sema-form)
-                      (read-many (llm/complete st-prompt#))
-                      (llm/extract st-schema# st-prompt#)))
+                    (let ((st-call-opts# (st-pick# {} '(:model :max-tokens :temperature
+                                                        :reasoning-effort :timeout))))
+                      (if (= st-schema# :sema-form)
+                        (read-many (if (empty? st-call-opts#)
+                                       (llm/complete st-prompt#)
+                                       (llm/complete st-prompt# st-call-opts#)))
+                        (if (empty? st-call-opts#)
+                            (llm/extract st-schema# st-prompt#)
+                            (llm/extract st-schema# st-prompt# st-call-opts#)))))
                    ;; plain — text completion.
-                   (else (llm/complete st-prompt#)))))))))))
+                   (else
+                    (let ((st-call-opts# (st-pick# {} '(:model :max-tokens :temperature
+                                                        :reasoning-effort :timeout))))
+                      (if (empty? st-call-opts#)
+                          (llm/complete st-prompt#)
+                          (llm/complete st-prompt# st-call-opts#)))))))))))))
 
 ;; workflow/run-form: evaluate a workflow form (or a list of top-level forms as
 ;; returned by a {:schema :sema-form} step) and return its {:status …} envelope.
@@ -933,7 +957,7 @@ pub const PRELUDE: &str = r#"
       (if (:has-tools __r)
           (begin (__agent-exec-tools __h)
                  (if (:done __r) (__agent-finish __h) (__agent-drive __h)))
-          (__agent-finish __h)))))
+          (if (:done __r) (__agent-finish __h) (__agent-drive __h))))))
 
 ;; `:on-partial` egress for a run that ends by error or cancellation. `__agent-finish`
 ;; already builds the `{:response :messages :session}` map on that path (it is what the

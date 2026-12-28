@@ -147,6 +147,10 @@ fn runtime_extract_finalizer_traces_pending_validation_values() {
             schema_desc: String::new(),
             system: String::new(),
             model: String::new(),
+            max_tokens: None,
+            temperature: None,
+            reasoning_effort: None,
+            timeout_ms: None,
             messages: Vec::new(),
             validate: true,
             max_retries: 1,
@@ -191,6 +195,7 @@ fn exec_tools_continuation_traces_its_value_edges() {
         name: "t".into(),
         arguments: json!({"a": 1}),
         thought_signature: None,
+        arguments_truncated: false,
     };
     // Idle (no active call): 2 tools + 1 callback = 3 edges.
     let mut cont = ExecToolsContinuation {
@@ -1075,6 +1080,7 @@ fn cached_tool_call_turns_survive_the_round_trip() {
             name: "get_weather".to_string(),
             arguments: serde_json::json!({"city": "Oslo"}),
             thought_signature: None,
+            arguments_truncated: false,
         }],
         usage: Usage::default(),
         stop_reason: Some("tool_use".to_string()),
@@ -1108,9 +1114,9 @@ fn cache_entries_without_tool_calls_still_deserialize() {
 
 // ── Accounting rules for policy rejection, zero usage, budgets, and pricing ─────
 
-/// The model `Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8` costs $0.20/M input tokens at
-/// the canonical price and $2.00/M as served by `togetherai` (`pricing-data.json`).
-const TWO_PRICE_MODEL: &str = "Qwen/Qwen3-Coder-480B-A35B-Instruct-FP8";
+/// The model `Qwen/Qwen3.5-9B` costs $0.10/M input tokens at the canonical
+/// price and $0.17/M as served by `togetherai` (`pricing-data.json`).
+const TWO_PRICE_MODEL: &str = "Qwen/Qwen3.5-9B";
 
 fn one_million_input_tokens() -> Usage {
     Usage {
@@ -1137,7 +1143,7 @@ fn track_usage_prices_with_the_provider_on_the_charge() {
     ))
     .unwrap();
     assert!(
-        (session_cost_snapshot() - 2.0).abs() < 1e-9,
+        (session_cost_snapshot() - 0.17).abs() < 1e-9,
         "togetherai price"
     );
 
@@ -1149,7 +1155,7 @@ fn track_usage_prices_with_the_provider_on_the_charge() {
     ))
     .unwrap();
     assert!(
-        (session_cost_snapshot() - 0.2).abs() < 1e-9,
+        (session_cost_snapshot() - 0.10).abs() < 1e-9,
         "canonical price"
     );
 }

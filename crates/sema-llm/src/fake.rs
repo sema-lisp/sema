@@ -215,6 +215,15 @@ impl FakeProviderBuilder {
         self
     }
 
+    /// Script a plain text reply with an explicit provider `stop_reason`
+    /// (for example `"max_tokens"` or `"length"`).
+    pub fn reply_with_stop_reason(mut self, text: &str, stop_reason: &str) -> Self {
+        let mut resp = self.chat_text(text, None);
+        resp.stop_reason = Some(stop_reason.to_string());
+        self.script.push_back(FakeReply::Chat(resp));
+        self
+    }
+
     /// Script an assistant turn that emits a single tool call (empty text content,
     /// `tool_use` stop reason) — mirrors how OpenAI/Anthropic return tool calls.
     pub fn tool_call(mut self, id: &str, name: &str, arguments: serde_json::Value) -> Self {
@@ -223,7 +232,42 @@ impl FakeProviderBuilder {
             name: name.to_string(),
             arguments,
             thought_signature: None,
+            arguments_truncated: false,
         }]);
+        self
+    }
+
+    /// Script an assistant turn emitting a single tool call with an explicit
+    /// `stop_reason` and `arguments_truncated` flag (models a response cut off
+    /// at `max_tokens` mid-tool-call).
+    pub fn tool_call_with_stop_reason(
+        mut self,
+        id: &str,
+        name: &str,
+        arguments: serde_json::Value,
+        stop_reason: &str,
+        arguments_truncated: bool,
+    ) -> Self {
+        let resp = ChatResponse {
+            content: String::new(),
+            role: "assistant".to_string(),
+            model: self.default_model.clone(),
+            tool_calls: vec![ToolCall {
+                id: id.to_string(),
+                name: name.to_string(),
+                arguments,
+                thought_signature: None,
+                arguments_truncated,
+            }],
+            usage: Usage {
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                model: self.default_model.clone(),
+                ..Default::default()
+            },
+            stop_reason: Some(stop_reason.to_string()),
+        };
+        self.script.push_back(FakeReply::Chat(resp));
         self
     }
 
@@ -498,6 +542,7 @@ impl LlmProvider for FakeProvider {
                         name: spec.tool_name.clone(),
                         arguments: spec.args.clone(),
                         thought_signature: None,
+                        arguments_truncated: false,
                     }],
                     usage: Usage {
                         prompt_tokens: 10,

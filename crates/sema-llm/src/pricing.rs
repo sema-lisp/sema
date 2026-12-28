@@ -32,6 +32,40 @@ fn default_true() -> bool {
     true
 }
 
+/// Token window limits for a model, sourced from models.dev.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModelLimits {
+    /// Total context window (tokens).
+    pub context_window: Option<u32>,
+    /// Explicit input token cap when separate from `context_window` (for example GPT-5.5).
+    pub input_limit: Option<u32>,
+    /// Maximum output tokens per response.
+    pub output_limit: Option<u32>,
+}
+
+impl ModelLimits {
+    /// Effective input token limit: the smaller of `input_limit` and `context_window`
+    /// when both are known, otherwise whichever is present.
+    pub fn input_window(&self) -> Option<u32> {
+        match (self.input_limit, self.context_window) {
+            (Some(i), Some(c)) => Some(i.min(c)),
+            (Some(i), None) => Some(i),
+            (None, Some(c)) => Some(c),
+            (None, None) => None,
+        }
+    }
+}
+
+/// Pricing and window limits for one model entry.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelInfo {
+    pub input_cost: f64,
+    pub output_cost: f64,
+    pub cache_read_cost: Option<f64>,
+    pub cache_write_cost: Option<f64>,
+    pub limits: ModelLimits,
+}
+
 #[derive(Debug, serde::Deserialize)]
 struct PricingEntry {
     id: String,
@@ -41,9 +75,16 @@ struct PricingEntry {
     name: String,
     input: f64,
     output: f64,
-    #[allow(dead_code)]
     #[serde(default)]
     input_cached: Option<f64>,
+    #[serde(default)]
+    cache_write: Option<f64>,
+    #[serde(default)]
+    context_window: Option<u32>,
+    #[serde(default)]
+    input_limit: Option<u32>,
+    #[serde(default)]
+    output_limit: Option<u32>,
     /// True for the canonical first-party listing of this id (the lab over resellers).
     /// Bare-id lookups use canonical entries; every vendor listing is still kept for
     /// provider-qualified lookups.
@@ -51,15 +92,31 @@ struct PricingEntry {
     canonical: bool,
 }
 
+impl PricingEntry {
+    fn to_info(&self) -> ModelInfo {
+        ModelInfo {
+            input_cost: self.input,
+            output_cost: self.output,
+            cache_read_cost: self.input_cached,
+            cache_write_cost: self.cache_write,
+            limits: ModelLimits {
+                context_window: self.context_window,
+                input_limit: self.input_limit,
+                output_limit: self.output_limit,
+            },
+        }
+    }
+}
+
 /// Parsed, indexed form of the embedded snapshot.
 struct EmbeddedPricing {
     updated_at: String,
-    /// Bare `id` → price, canonical (first-party) listing only.
-    by_id: HashMap<String, (f64, f64)>,
-    /// `"vendor/id"` → price, for every vendor listing (resellers/gateways included).
-    by_qualified: HashMap<String, (f64, f64)>,
-    /// `(id, input, output)` for longest-substring fallback matching (canonical only).
-    entries: Vec<(String, f64, f64)>,
+    /// Bare `id` → model info, canonical (first-party) listing only.
+    by_id: HashMap<String, ModelInfo>,
+    /// `"vendor/id"` → model info, for every vendor listing (resellers/gateways included).
+    by_qualified: HashMap<String, ModelInfo>,
+    /// `(id, info)` for longest-substring fallback matching (canonical only).
+    entries: Vec<(String, ModelInfo)>,
 }
 
 static EMBEDDED: OnceLock<EmbeddedPricing> = OnceLock::new();
@@ -74,10 +131,11 @@ fn embedded() -> &'static EmbeddedPricing {
         let mut by_qualified = HashMap::with_capacity(data.prices.len());
         let mut entries = Vec::new();
         for e in &data.prices {
-            by_qualified.insert(format!("{}/{}", e.vendor, e.id), (e.input, e.output));
+            let info = e.to_info();
+            by_qualified.insert(format!("{}/{}", e.vendor, e.id), info);
             if e.canonical {
-                by_id.insert(e.id.clone(), (e.input, e.output));
-                entries.push((e.id.clone(), e.input, e.output));
+                by_id.insert(e.id.clone(), info);
+                entries.push((e.id.clone(), info));
             }
         }
         EmbeddedPricing {
@@ -102,18 +160,26 @@ fn lookup_custom(model: &str) -> Option<(f64, f64)> {
     })
 }
 
-fn lookup_embedded(model: &str) -> Option<(f64, f64)> {
+fn lookup_embedded_info(model: &str) -> Option<ModelInfo> {
     let p = embedded();
     // Exact match on canonical bare id, then on an explicit "vendor/id".
-    if let Some(price) = p.by_id.get(model).or_else(|| p.by_qualified.get(model)) {
-        return Some(*price);
+    if let Some(info) = p.by_id.get(model).or_else(|| p.by_qualified.get(model)) {
+        return Some(*info);
     }
     // Substring fallback: longest matching id wins (handles dated/suffixed variants).
     p.entries
         .iter()
-        .filter(|(id, _, _)| model.contains(id.as_str()))
-        .max_by_key(|(id, _, _)| id.len())
-        .map(|(_, input, output)| (*input, *output))
+        .filter(|(id, _)| model.contains(id.as_str()))
+        .max_by_key(|(id, _)| id.len())
+        .map(|(_, info)| *info)
+}
+
+fn lookup_embedded_info_for(provider: &str, model: &str) -> Option<ModelInfo> {
+    let qualified = format!("{}/{}", vendor_for_provider(provider), model);
+    if let Some(info) = embedded().by_qualified.get(&qualified) {
+        return Some(*info);
+    }
+    lookup_embedded_info(model)
 }
 
 /// Map a Sema provider name to its models.dev vendor key.
@@ -129,10 +195,67 @@ fn vendor_for_provider(provider: &str) -> &str {
     }
 }
 
+/// Returns pricing and token limits for `model` using the canonical first-party entry.
+/// Custom pricing set via `(llm/set-pricing ...)` overrides the input/output costs while
+/// preserving any embedded limits.
+pub fn model_info(model: &str) -> Option<ModelInfo> {
+    let embedded_info = lookup_embedded_info(model);
+    if let Some((input_cost, output_cost)) = lookup_custom(model) {
+        return Some(match embedded_info {
+            Some(mut info) => {
+                info.input_cost = input_cost;
+                info.output_cost = output_cost;
+                info
+            }
+            None => ModelInfo {
+                input_cost,
+                output_cost,
+                cache_read_cost: None,
+                cache_write_cost: None,
+                limits: ModelLimits::default(),
+            },
+        });
+    }
+    embedded_info
+}
+
+/// Provider-aware variant of [`model_info`].
+pub fn model_info_for(provider: &str, model: &str) -> Option<ModelInfo> {
+    let embedded_info = lookup_embedded_info_for(provider, model);
+    if let Some((input_cost, output_cost)) = lookup_custom(model) {
+        return Some(match embedded_info {
+            Some(mut info) => {
+                info.input_cost = input_cost;
+                info.output_cost = output_cost;
+                info
+            }
+            None => ModelInfo {
+                input_cost,
+                output_cost,
+                cache_read_cost: None,
+                cache_write_cost: None,
+                limits: ModelLimits::default(),
+            },
+        });
+    }
+    embedded_info
+}
+
+/// Returns token window limits for `model` from the canonical first-party entry.
+pub fn model_limits(model: &str) -> Option<ModelLimits> {
+    lookup_embedded_info(model).map(|info| info.limits)
+}
+
+/// Provider-aware token window limits for `model` as served by `provider`.
+pub fn model_limits_for(provider: &str, model: &str) -> Option<ModelLimits> {
+    lookup_embedded_info_for(provider, model).map(|info| info.limits)
+}
+
 /// Returns `(input_cost_per_million, output_cost_per_million)` for a model, using the
 /// canonical first-party price.
 pub fn model_pricing(model: &str) -> Option<(f64, f64)> {
-    lookup_custom(model).or_else(|| lookup_embedded(model))
+    lookup_custom(model)
+        .or_else(|| lookup_embedded_info(model).map(|i| (i.input_cost, i.output_cost)))
 }
 
 /// Provider-aware pricing: resolves the price for `model` as served by `provider`, so
@@ -142,11 +265,7 @@ pub fn model_pricing_for(provider: &str, model: &str) -> Option<(f64, f64)> {
     if let Some(price) = lookup_custom(model) {
         return Some(price);
     }
-    let qualified = format!("{}/{}", vendor_for_provider(provider), model);
-    if let Some(price) = embedded().by_qualified.get(&qualified) {
-        return Some(*price);
-    }
-    lookup_embedded(model)
+    lookup_embedded_info_for(provider, model).map(|i| (i.input_cost, i.output_cost))
 }
 
 fn cost_from(prices: (f64, f64), usage: &Usage) -> f64 {
@@ -257,7 +376,7 @@ mod tests {
         assert_eq!(model_pricing("gpt-5.5"), Some((5.0, 30.0)));
         assert_eq!(model_pricing("claude-sonnet-4-6"), Some((3.0, 15.0)));
         assert_eq!(model_pricing("grok-4.3"), Some((1.25, 2.5)));
-        assert_eq!(model_pricing("mistral-large-latest"), Some((0.5, 1.5)));
+        assert_eq!(model_pricing("mistral-large-latest"), Some((0.7, 2.1)));
     }
 
     #[test]
@@ -287,7 +406,7 @@ mod tests {
         assert_eq!(vendor_for_provider("openai"), "openai");
         assert_eq!(
             model_pricing_for("gemini", "gemini-3.5-flash"),
-            Some((1.5, 9.0))
+            Some((1.5, 7.5))
         );
         assert_eq!(
             model_pricing_for("moonshot", "kimi-k2.6"),
@@ -355,5 +474,43 @@ mod tests {
         let (source, updated_at) = pricing_status();
         assert_eq!(source, "embedded");
         assert!(updated_at.is_some());
+    }
+
+    #[test]
+    fn test_model_limits_populated_from_snapshot() {
+        let sonnet = model_limits_for("anthropic", "claude-sonnet-4-6").expect("sonnet limits");
+        assert!(sonnet.context_window.unwrap_or(0) >= 200_000);
+        assert!(sonnet.output_limit.unwrap_or(0) >= 64_000);
+        assert_eq!(sonnet.input_window(), sonnet.context_window);
+
+        let gpt55 = model_limits_for("openai", "gpt-5.5").expect("gpt-5.5 limits");
+        assert_eq!(gpt55.context_window, Some(1_050_000));
+        assert_eq!(gpt55.input_limit, Some(922_000));
+        assert_eq!(gpt55.output_limit, Some(128_000));
+        // When both input_limit and context_window are present, input_window picks the smaller.
+        assert_eq!(gpt55.input_window(), Some(922_000));
+
+        let info = model_info_for("anthropic", "claude-sonnet-4-6").expect("sonnet info");
+        assert_eq!(info.cache_read_cost, Some(0.3));
+        assert_eq!(info.cache_write_cost, Some(3.75));
+    }
+
+    #[test]
+    fn test_model_limits_input_window_fallbacks() {
+        let only_ctx = ModelLimits {
+            context_window: Some(200_000),
+            input_limit: None,
+            output_limit: Some(64_000),
+        };
+        assert_eq!(only_ctx.input_window(), Some(200_000));
+
+        let only_input = ModelLimits {
+            context_window: None,
+            input_limit: Some(128_000),
+            output_limit: None,
+        };
+        assert_eq!(only_input.input_window(), Some(128_000));
+
+        assert_eq!(ModelLimits::default().input_window(), None);
     }
 }

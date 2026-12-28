@@ -73,6 +73,29 @@ pub(super) fn chat_request_to_value(request: &ChatRequest) -> Value {
                 Value::keyword("content"),
                 Value::string(&m.content.to_text()),
             );
+            if !m.tool_calls.is_empty() {
+                let tcs: Vec<Value> = m
+                    .tool_calls
+                    .iter()
+                    .map(|tc| {
+                        let mut tc_map = BTreeMap::new();
+                        tc_map.insert(Value::keyword("id"), Value::string(&tc.id));
+                        tc_map.insert(Value::keyword("name"), Value::string(&tc.name));
+                        tc_map.insert(
+                            Value::keyword("arguments"),
+                            sema_core::json_to_value(&tc.arguments),
+                        );
+                        Value::map(tc_map)
+                    })
+                    .collect();
+                msg_map.insert(Value::keyword("tool-calls"), Value::list(tcs));
+            }
+            if let Some(ref id) = m.tool_call_id {
+                msg_map.insert(Value::keyword("tool-call-id"), Value::string(id));
+            }
+            if let Some(ref name) = m.tool_name {
+                msg_map.insert(Value::keyword("tool-name"), Value::string(name));
+            }
             Value::map(msg_map)
         })
         .collect();
@@ -86,6 +109,12 @@ pub(super) fn chat_request_to_value(request: &ChatRequest) -> Value {
     }
     if let Some(ref system) = request.system {
         map.insert(Value::keyword("system"), Value::string(system));
+    }
+    if let Some(ref effort) = request.reasoning_effort {
+        map.insert(Value::keyword("reasoning-effort"), Value::string(effort));
+    }
+    if let Some(timeout_ms) = request.timeout_ms {
+        map.insert(Value::keyword("timeout"), Value::int(timeout_ms as i64));
     }
 
     if !request.tools.is_empty() {
@@ -221,6 +250,10 @@ pub(super) fn parse_lisp_provider_response(
                                     .get(&Value::keyword("thought-signature"))
                                     .and_then(|v| v.as_str())
                                     .map(|s| s.to_string()),
+                                arguments_truncated: tc_map
+                                    .get(&Value::keyword("arguments-truncated"))
+                                    .map(|v| v.is_truthy())
+                                    .unwrap_or(false),
                             })
                         })
                         .collect()

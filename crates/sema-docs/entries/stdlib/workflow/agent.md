@@ -14,7 +14,9 @@ hand it to a workflow `step` via `:agent` to run it as a journaled step.
 
 `opts` keys (all optional): `:system` (system prompt string), `:tools` (a list/vector of
 `deftool` values), `:model` (provider model id; omit for the default), `:max-turns` (tool-loop
-cap, default `10`), and `:name` (empty for an anonymous agent).
+cap, default `10`), `:max-tokens` (positive integer output cap; omit for provider default),
+`:temperature`, `:reasoning-effort`, `:timeout` (milliseconds), `:on-max-tokens` (`:return`,
+`:continue`, or `:error`), and `:name` (empty for an anonymous agent).
 
 ```sema
 (deftool get-weather "Get weather" {:city {:type :string}}

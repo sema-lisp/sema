@@ -56,7 +56,11 @@ jq --arg generated "$GENERATED" '
           name: ($m.name // $m.id),
           input: $m.cost.input,
           output: $m.cost.output,
-          input_cached: ($m.cost.cache_read // null)
+          input_cached: ($m.cost.cache_read // null),
+          cache_write: ($m.cost.cache_write // null),
+          context_window: ($m.limit.context // null),
+          input_limit: ($m.limit.input // null),
+          output_limit: ($m.limit.output // null)
         }
     ]
     # Mark the canonical (highest-priority vendor) entry per id, keeping all entries.

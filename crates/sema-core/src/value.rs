@@ -796,6 +796,50 @@ pub enum FileAccess {
     Delete,
 }
 
+/// Action when an agent response hits the output token limit (`max_tokens`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OnMaxTokens {
+    /// Return the partial response with `:stop-reason :max-tokens`.
+    #[default]
+    Return,
+    /// Ask the model to continue (up to 3 continuations) and concatenate the text.
+    Continue,
+    /// Return an LLM error.
+    Error,
+}
+
+impl OnMaxTokens {
+    pub fn parse(value: &str) -> Result<Self, SemaError> {
+        match value {
+            "return" => Ok(Self::Return),
+            "continue" => Ok(Self::Continue),
+            "error" => Ok(Self::Error),
+            other => Err(SemaError::eval(format!(
+                "invalid :on-max-tokens value '{other}' (expected :return, :continue, or :error)"
+            ))),
+        }
+    }
+
+    pub fn from_value(v: &Value) -> Result<Option<Self>, SemaError> {
+        if v.is_nil() {
+            return Ok(None);
+        }
+        let name = v
+            .as_keyword()
+            .or_else(|| v.as_str().map(str::to_string))
+            .ok_or_else(|| SemaError::type_error("keyword or string", v.type_name()))?;
+        Self::parse(&name).map(Some)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Return => "return",
+            Self::Continue => "continue",
+            Self::Error => "error",
+        }
+    }
+}
+
 /// An agent: system prompt + tools + config for autonomous loops.
 #[derive(Debug, Clone)]
 pub struct Agent {
@@ -804,6 +848,125 @@ pub struct Agent {
     pub tools: Vec<Value>,
     pub max_turns: usize,
     pub model: String,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f64>,
+    pub reasoning_effort: Option<String>,
+    pub timeout_ms: Option<u64>,
+    pub on_max_tokens: Option<OnMaxTokens>,
+}
+
+impl Agent {
+    /// Build an `Agent` from an evaluated options map. Used by both `defagent`
+    /// (`default_name = Some(sym)`) and `(agent opts)` (`default_name = None`).
+    pub fn from_options(
+        default_name: Option<String>,
+        opts: &BTreeMap<Value, Value>,
+    ) -> Result<Self, SemaError> {
+        let name = default_name.unwrap_or_else(|| {
+            opts.get(&Value::keyword("name"))
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default()
+        });
+        let system = opts
+            .get(&Value::keyword("system"))
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let tools = opts
+            .get(&Value::keyword("tools"))
+            .map(|v| {
+                if let Some(l) = v.as_list() {
+                    l.to_vec()
+                } else if let Some(v) = v.as_vector() {
+                    v.to_vec()
+                } else {
+                    vec![]
+                }
+            })
+            .unwrap_or_default();
+        let max_turns = match opts.get(&Value::keyword("max-turns")) {
+            None => 10,
+            Some(v) if v.is_nil() => 10,
+            Some(v) => {
+                let n = v
+                    .as_int()
+                    .ok_or_else(|| SemaError::type_error("integer", v.type_name()))?;
+                if n < 0 {
+                    return Err(SemaError::eval(":max-turns must be a non-negative integer"));
+                }
+                n as usize
+            }
+        };
+        let model = opts
+            .get(&Value::keyword("model"))
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let max_tokens = match opts.get(&Value::keyword("max-tokens")) {
+            None => None,
+            Some(v) if v.is_nil() => None,
+            Some(v) => {
+                let n = v
+                    .as_int()
+                    .ok_or_else(|| SemaError::type_error("positive integer", v.type_name()))?;
+                let positive = u32::try_from(n)
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| SemaError::eval(":max-tokens must be a positive integer"))?;
+                Some(positive)
+            }
+        };
+        let temperature = match opts.get(&Value::keyword("temperature")) {
+            None => None,
+            Some(v) if v.is_nil() => None,
+            Some(v) => {
+                let t = v
+                    .as_float()
+                    .ok_or_else(|| SemaError::type_error("number", v.type_name()))?;
+                Some(t)
+            }
+        };
+        let reasoning_effort = match opts.get(&Value::keyword("reasoning-effort")) {
+            None => None,
+            Some(v) if v.is_nil() => None,
+            Some(v) => {
+                let effort = v
+                    .as_keyword()
+                    .or_else(|| v.as_str().map(str::to_string))
+                    .ok_or_else(|| SemaError::type_error("keyword or string", v.type_name()))?;
+                Some(effort)
+            }
+        };
+        let timeout_ms = match opts.get(&Value::keyword("timeout")) {
+            None => None,
+            Some(v) if v.is_nil() => None,
+            Some(v) => {
+                let n = v
+                    .as_int()
+                    .ok_or_else(|| SemaError::type_error("positive integer", v.type_name()))?;
+                let positive = u64::try_from(n)
+                    .ok()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| SemaError::eval(":timeout must be a positive integer (ms)"))?;
+                Some(positive)
+            }
+        };
+        let on_max_tokens = match opts.get(&Value::keyword("on-max-tokens")) {
+            None => None,
+            Some(v) => OnMaxTokens::from_value(v)?,
+        };
+
+        Ok(Agent {
+            name,
+            system,
+            tools,
+            max_turns,
+            model,
+            max_tokens,
+            temperature,
+            reasoning_effort,
+            timeout_ms,
+            on_max_tokens,
+        })
+    }
 }
 
 /// A multimethod: dispatch-function + method table.

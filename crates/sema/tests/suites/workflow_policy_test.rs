@@ -568,12 +568,14 @@ fn batched_tool_provider(path: &str) -> FakeProvider {
                 name: "allowed-tool".into(),
                 arguments: serde_json::json!({"path": path}),
                 thought_signature: None,
+                arguments_truncated: false,
             },
             ToolCall {
                 id: "blocked_1".into(),
                 name: "blocked-tool".into(),
                 arguments: serde_json::json!({"path": path}),
                 thought_signature: None,
+                arguments_truncated: false,
             },
         ])
         .reply("finished")

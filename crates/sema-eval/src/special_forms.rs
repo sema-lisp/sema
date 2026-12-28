@@ -260,42 +260,7 @@ pub(crate) fn register_agent(name: &str, opts: Value, env: &Env) -> Result<Value
     let opts_map = opts
         .as_map_rc()
         .ok_or_else(|| SemaError::type_error("map", opts.type_name()))?;
-
-    let system = opts_map
-        .get(&Value::keyword("system"))
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_default();
-
-    let tools = opts_map
-        .get(&Value::keyword("tools"))
-        .map(|v| {
-            if let Some(l) = v.as_list() {
-                l.to_vec()
-            } else if let Some(v) = v.as_vector() {
-                v.to_vec()
-            } else {
-                vec![]
-            }
-        })
-        .unwrap_or_default();
-
-    let max_turns = opts_map
-        .get(&Value::keyword("max-turns"))
-        .and_then(|v| v.as_int())
-        .unwrap_or(10) as usize;
-
-    let model = opts_map
-        .get(&Value::keyword("model"))
-        .and_then(|v| v.as_str().map(|s| s.to_string()))
-        .unwrap_or_default();
-
-    let agent = Value::agent(Agent {
-        name: name.to_string(),
-        system,
-        tools,
-        max_turns,
-        model,
-    });
+    let agent = Value::agent(Agent::from_options(Some(name.to_string()), &opts_map)?);
     env.set(intern(name), agent.clone());
     Ok(agent)
 }

@@ -100,7 +100,12 @@ Define an agent with a system prompt, tools, model, and turn limit.
   {:system "You are a weather assistant. Use the get-weather tool."
    :tools [get-weather]
    :model "claude-haiku-4-5-20251001"
-   :max-turns 3})
+   :max-turns 3
+   :max-tokens 16384        ; optional output cap per turn (omit for provider default)
+   :temperature 0.2         ; optional sampling temperature
+   :reasoning-effort :low   ; optional reasoning tier
+   :timeout 60000           ; optional per-request timeout (ms)
+   :on-max-tokens :return}) ; :return (default), :continue, or :error
 ```
 
 ### `agent/run`
@@ -116,17 +121,20 @@ An optional third argument takes per-run options. **Passing an options map chang
 ```sema
 (define result
   (agent/run weather-bot "What's the weather in Tokyo?"
-    {:reasoning-effort :high       ; reasoning effort for this run (see Completion)
+    {:max-tokens 32768             ; per-run overrides (precedence: run opts > agent > default)
+     :reasoning-effort :high       ; reasoning effort for this run (see Completion)
+     :on-max-tokens :return        ; :return (default), :continue, or :error
      :messages prior-history       ; seed the loop with prior conversation
      :memory mem                   ; persistent thread — see Agent Memory
      :on-tool-call observe-tool     ; observe each tool call — see below
      :authorize-tool-call approve   ; decide whether each tool call runs — see below
      :on-partial keep-partial}))    ; keep the transcript if the run is cancelled
 
-(:response result)   ; => the final answer string
-(:messages result)   ; => the full conversation (to continue or inspect)
-(:usage result)      ; => this turn's own token/cost tally, summed across
-                     ;    every round of the tool loop — see Cost Tracking
+(:response result)     ; => the final answer string
+(:stop-reason result)  ; => :end-turn, :max-tokens, :max-turns, etc.
+(:messages result)     ; => the full conversation (to continue or inspect)
+(:usage result)        ; => this turn's own token/cost tally, summed across
+                       ;    every round of the tool loop — see Cost Tracking
 ```
 
 `:usage` is `{:prompt-tokens :completion-tokens :total-tokens
@@ -223,6 +231,12 @@ The loop is bounded by `:max-turns` and aborts after 5 consecutive tool errors.
 
 ```sema
 (agent/max-turns weather-bot)           ; => 3
+```
+
+### `agent/max-tokens`
+
+```sema
+(agent/max-tokens weather-bot)          ; => 16384 (or nil if unset)
 ```
 
 ### `agent?`

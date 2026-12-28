@@ -350,10 +350,9 @@ pub(super) fn complete_offload_prep(mut request: ChatRequest) -> Result<Complete
     // ── Cassette decision (replay → Inline; miss → Err) ──────────────────
     // Keyed by the request as-is (no default-model resolution), matching
     // `run_completion`'s key so record/replay agree with the sync path.
-    let cassette_decision = cassette_scope.as_ref().map(|scope| {
-        let key = compute_cache_key(&request);
-        (key.clone(), scope.borrow().decide(&key))
-    });
+    let cassette_decision = cassette_scope
+        .as_ref()
+        .map(|scope| cassette_decide_for_request(scope, &request));
     match cassette_decision {
         Some((_, crate::cassette::Decision::Replay(entry))) => {
             enforce_stored_model_policy(&entry.provider, &entry.model, PolicySource::Cassette)?;
@@ -1305,18 +1304,17 @@ pub(super) fn run_completion(
     request: ChatRequest,
     span: &sema_otel::LlmSpan,
 ) -> Result<Completion, SemaError> {
-    if current_cassette_scope().is_none() {
+    let Some(scope) = current_cassette_scope() else {
         let (response, provider) = do_complete_inner(request.clone(), span)?;
         let completion = Completion::new(response, ResponseOrigin::Provider, provider)
             .checked(PolicySource::Request)?;
         set_origin_response_telemetry(span, &request, &completion);
         return Ok(completion);
-    }
+    };
     // Key by the request as-is (no default-model resolution) so record and replay
     // produce the same key for an identical call, even with no provider configured
     // (keyless replay). Shares the hashing with the response cache.
-    let key = compute_cache_key(&request);
-    let decision = cassette_decide(&key).expect("cassette scope checked above");
+    let (key, decision) = cassette_decide_for_request(&scope, &request);
     match decision {
         crate::cassette::Decision::Replay(entry) => {
             enforce_stored_model_policy(&entry.provider, &entry.model, PolicySource::Cassette)?;

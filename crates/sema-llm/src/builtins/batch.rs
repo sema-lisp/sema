@@ -207,12 +207,15 @@ pub(super) fn register(env: &Env) {
         let mut max_tokens = None;
         let mut temperature = None;
         let mut system = None;
+        let mut reasoning_effort = None;
         if let Some(opts) = args.get(2).and_then(Value::as_map_rc) {
             model = opts.opt_str("model").unwrap_or_default();
-            max_tokens = opts.opt_int("max-tokens").map(|n| n as u32);
+            max_tokens = parse_opt_max_tokens(&opts)?.flatten();
             temperature = opts.opt_f64("temperature");
             system = opts.opt_str("system");
+            reasoning_effort = opts.opt_name("reasoning-effort");
         }
+        let timeout_ms = opt_timeout_ms(args.get(2));
 
         let prompts = items
             .iter()
@@ -229,9 +232,11 @@ pub(super) fn register(env: &Env) {
             .map(|prompt_text| {
                 let mut request =
                     ChatRequest::new(model.clone(), vec![ChatMessage::new("user", prompt_text)]);
-                request.max_tokens = max_tokens.or(Some(4096));
+                request.max_tokens = max_tokens;
                 request.temperature = temperature;
                 request.system = system.clone();
+                request.reasoning_effort = reasoning_effort.clone();
+                request.timeout_ms = timeout_ms;
                 request
             })
             .collect::<Vec<_>>();
@@ -295,15 +300,18 @@ pub(super) fn register(env: &Env) {
         let mut max_tokens = None;
         let mut temperature = None;
         let mut system = None;
+        let mut reasoning_effort = None;
 
         if let Some(opts_val) = args.get(1) {
             if let Some(opts) = opts_val.as_map_rc() {
                 model = opts.opt_str("model").unwrap_or_default();
-                max_tokens = opts.opt_int("max-tokens").map(|n| n as u32);
+                max_tokens = parse_opt_max_tokens(&opts)?.flatten();
                 temperature = opts.opt_f64("temperature");
                 system = opts.opt_str("system");
+                reasoning_effort = opts.opt_name("reasoning-effort");
             }
         }
+        let timeout_ms = opt_timeout_ms(args.get(1));
 
         let requests: Vec<ChatRequest> = prompts
             .iter()
@@ -314,9 +322,11 @@ pub(super) fn register(env: &Env) {
                     .unwrap_or_else(|| prompt_val.to_string());
                 let messages = vec![ChatMessage::new("user", prompt_text)];
                 let mut req = ChatRequest::new(model.clone(), messages);
-                req.max_tokens = max_tokens.or(Some(4096));
+                req.max_tokens = max_tokens;
                 req.temperature = temperature;
                 req.system = system.clone();
+                req.reasoning_effort = reasoning_effort.clone();
+                req.timeout_ms = timeout_ms;
                 req
             })
             .collect();

@@ -87,6 +87,32 @@ impl ToolNameMap {
     }
 }
 
+/// Default `max_tokens` sent to Anthropic on non-streaming requests when the
+/// caller leaves `max_tokens` unset. Stays below Anthropic's streaming-required
+/// ceiling while giving 4x more room than 4096.
+const ANTHROPIC_DEFAULT_NON_STREAM_MAX_TOKENS: u32 = 16_384;
+
+/// Default `max_tokens` sent to Anthropic on streaming requests when the caller
+/// leaves `max_tokens` unset (clamped to the model's `output_limit` when known).
+const ANTHROPIC_DEFAULT_STREAM_MAX_TOKENS: u32 = 64_000;
+
+/// Resolve Anthropic's required `max_tokens` wire value from an optional caller
+/// cap, the model's catalog `output_limit`, and whether the request streams.
+fn resolve_anthropic_output_room(model: &str, requested: Option<u32>, streaming: bool) -> u32 {
+    if let Some(n) = requested {
+        return n;
+    }
+    let cap = if streaming {
+        ANTHROPIC_DEFAULT_STREAM_MAX_TOKENS
+    } else {
+        ANTHROPIC_DEFAULT_NON_STREAM_MAX_TOKENS
+    };
+    crate::pricing::model_limits_for("anthropic", model)
+        .and_then(|l| l.output_limit)
+        .map(|limit| limit.min(cap))
+        .unwrap_or(ANTHROPIC_DEFAULT_NON_STREAM_MAX_TOKENS)
+}
+
 pub struct AnthropicProvider {
     api_key: String,
     default_model: String,
@@ -104,12 +130,13 @@ impl AnthropicProvider {
 
     #[cfg(test)]
     fn build_request_body(&self, request: &ChatRequest) -> AnthropicRequest {
-        self.build_request_body_with_names(request).0
+        self.build_request_body_with_names(request, false).0
     }
 
     fn build_request_body_with_names(
         &self,
         request: &ChatRequest,
+        streaming: bool,
     ) -> (AnthropicRequest, ToolNameMap) {
         let name_map = ToolNameMap::from_request(request);
         let model = crate::provider::resolve_model(&request.model, &self.default_model);
@@ -210,9 +237,9 @@ impl AnthropicProvider {
 
         // Canonical reasoning_effort → Anthropic extended thinking. When enabled,
         // Anthropic requires max_tokens > budget_tokens and temperature unset
-        // (defaults to 1), so we keep the caller's max_tokens as output room on top
-        // of the thinking budget and drop temperature.
-        let output_room = request.max_tokens.unwrap_or(4096);
+        // (defaults to 1), so we keep the output room on top of the thinking
+        // budget (clamped to the model's output_limit when known) and drop temperature.
+        let output_room = resolve_anthropic_output_room(&model, request.max_tokens, streaming);
         let mut max_tokens = output_room;
         let mut temperature = request.temperature;
         let thinking = request
@@ -220,7 +247,15 @@ impl AnthropicProvider {
             .as_deref()
             .and_then(anthropic_thinking_budget)
             .map(|budget| {
-                max_tokens = budget + output_room;
+                let mut total = budget.saturating_add(output_room);
+                if let Some(limit) = crate::pricing::model_limits_for("anthropic", &model)
+                    .and_then(|l| l.output_limit)
+                {
+                    if limit > budget {
+                        total = total.min(limit);
+                    }
+                }
+                max_tokens = total;
                 temperature = None;
                 ThinkingConfig {
                     kind: "enabled",
@@ -237,7 +272,7 @@ impl AnthropicProvider {
                 system,
                 tools,
                 stop_sequences: request.stop_sequences.clone(),
-                stream: false,
+                stream: streaming,
                 thinking,
             },
             name_map,
@@ -245,7 +280,14 @@ impl AnthropicProvider {
     }
 
     async fn complete_async(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
-        let (body, name_map) = self.build_request_body_with_names(&request);
+        let (body, name_map) = self.build_request_body_with_names(&request, false);
+
+        // Anthropic rejects high non-streaming `max_tokens` with HTTP 400
+        // ("Streaming is required for operations that may take longer than 10 minutes").
+        // Stream internally over SSE and return the assembled ChatResponse.
+        if body.max_tokens > ANTHROPIC_DEFAULT_NON_STREAM_MAX_TOKENS {
+            return self.stream_complete_impl(request, |_: &str| Ok(())).await;
+        }
 
         let resp = crate::http::with_timeout(
             self.client.post("https://api.anthropic.com/v1/messages"),
@@ -284,6 +326,7 @@ impl AnthropicProvider {
                         name: name_map.resolve_wire(name),
                         arguments: input.clone(),
                         thought_signature: None,
+                        arguments_truncated: false,
                     });
                 }
                 // Thinking / redacted_thinking / unknown blocks: ignore.
@@ -312,8 +355,18 @@ impl AnthropicProvider {
         request: ChatRequest,
         on_chunk: &mut dyn FnMut(&str) -> Result<(), LlmError>,
     ) -> Result<ChatResponse, LlmError> {
-        let (mut body, name_map) = self.build_request_body_with_names(&request);
-        body.stream = true;
+        self.stream_complete_impl(request, on_chunk).await
+    }
+
+    async fn stream_complete_impl<F>(
+        &self,
+        request: ChatRequest,
+        mut on_chunk: F,
+    ) -> Result<ChatResponse, LlmError>
+    where
+        F: FnMut(&str) -> Result<(), LlmError>,
+    {
+        let (body, name_map) = self.build_request_body_with_names(&request, true);
         let model_name = body.model.clone();
 
         let resp = crate::http::with_timeout(
@@ -746,6 +799,7 @@ mod tests {
             name: name.into(),
             arguments: serde_json::json!({}),
             thought_signature: None,
+            arguments_truncated: false,
         };
         let mut assistant = ChatMessage::new("assistant", "");
         assistant.tool_calls = vec![call("a", "one"), call("b", "two")];
@@ -816,7 +870,7 @@ mod tests {
             },
         ];
         let provider = AnthropicProvider::new("test-key".into(), None).unwrap();
-        let (body, map) = provider.build_request_body_with_names(&req);
+        let (body, map) = provider.build_request_body_with_names(&req, false);
         assert_eq!(body.tools.len(), 2);
         for t in &body.tools {
             assert!(is_valid_anthropic_tool_name(&t.name));
@@ -824,5 +878,52 @@ mod tests {
         assert_ne!(body.tools[0].name, body.tools[1].name);
         assert_eq!(map.resolve_wire(&body.tools[0].name), "notebook/new");
         assert_eq!(map.resolve_wire(&body.tools[1].name), "notebook_new");
+    }
+
+    #[test]
+    fn default_max_tokens_uses_safe_non_stream_and_stream_caps() {
+        let p = AnthropicProvider::new("k".into(), Some("claude-sonnet-4-6".into())).unwrap();
+        let req = ChatRequest::new(
+            "claude-sonnet-4-6".into(),
+            vec![ChatMessage::new("user", "hi")],
+        );
+        let (non_stream, _) = p.build_request_body_with_names(&req, false);
+        assert_eq!(
+            non_stream.max_tokens,
+            ANTHROPIC_DEFAULT_NON_STREAM_MAX_TOKENS
+        );
+        assert!(!non_stream.stream);
+
+        let (stream_body, _) = p.build_request_body_with_names(&req, true);
+        assert_eq!(stream_body.max_tokens, ANTHROPIC_DEFAULT_STREAM_MAX_TOKENS);
+        assert!(stream_body.stream);
+    }
+
+    #[test]
+    fn explicit_max_tokens_is_preserved_verbatim() {
+        let p = AnthropicProvider::new("k".into(), Some("claude-sonnet-4-6".into())).unwrap();
+        let mut req = ChatRequest::new(
+            "claude-sonnet-4-6".into(),
+            vec![ChatMessage::new("user", "hi")],
+        );
+        req.max_tokens = Some(32_000);
+        let (body, _) = p.build_request_body_with_names(&req, false);
+        assert_eq!(body.max_tokens, 32_000);
+    }
+
+    #[test]
+    fn thinking_clamps_total_max_tokens_to_model_output_limit() {
+        let p =
+            AnthropicProvider::new("k".into(), Some("claude-haiku-4-5-20251001".into())).unwrap();
+        let mut req = ChatRequest::new(
+            "claude-haiku-4-5-20251001".into(),
+            vec![ChatMessage::new("user", "hi")],
+        );
+        req.reasoning_effort = Some("high".into());
+        // On streaming, default output_room is 64_000 and budget is 12_000.
+        // Sum (76_000) exceeds haiku-4-5's 64_000 output_limit, so it clamps to 64_000.
+        let (stream_body, _) = p.build_request_body_with_names(&req, true);
+        assert_eq!(stream_body.max_tokens, 64_000);
+        assert_eq!(stream_body.thinking.as_ref().unwrap().budget_tokens, 12_000);
     }
 }

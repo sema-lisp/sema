@@ -138,12 +138,12 @@ pub(super) fn complete_with_prompt(
 
     if let Some(opts) = opts.and_then(|v| v.as_map_rc()) {
         model = opts.opt_str("model").unwrap_or_default();
-        max_tokens = opts.opt_int("max-tokens").map(|n| n as u32);
+        max_tokens = parse_opt_max_tokens(&opts)?.flatten();
         temperature = opts.opt_f64("temperature");
     }
 
     let mut request = ChatRequest::new(model, messages);
-    request.max_tokens = max_tokens.or(Some(4096));
+    request.max_tokens = max_tokens;
     request.temperature = temperature;
     request.timeout_ms = opt_timeout_ms(opts);
 
@@ -661,7 +661,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
             if let Some(opts) = opts_val.as_map_rc() {
                 conv_scope = ConvScope::from_opts(Some(&opts));
                 model = opts.opt_str("model").unwrap_or_default();
-                max_tokens = opts.opt_int("max-tokens").map(|n| n as u32);
+                max_tokens = parse_opt_max_tokens(&opts)?.flatten();
                 temperature = opts.opt_f64("temperature");
                 system = opts.opt_str("system");
                 reasoning_effort = opts.opt_name("reasoning-effort");
@@ -677,7 +677,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
         let messages = vec![ChatMessage::new("user", prompt_text)];
 
         let mut request = ChatRequest::new(model, messages);
-        request.max_tokens = max_tokens.or(Some(4096));
+        request.max_tokens = max_tokens;
         request.temperature = temperature;
         request.system = system;
         request.reasoning_effort = reasoning_effort;
@@ -740,7 +740,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
                 if let Some(opts) = opts_val.as_map_rc() {
                     conv_scope = ConvScope::from_opts(Some(&opts));
                     model = opts.opt_str("model").unwrap_or_default();
-                    max_tokens = opts.opt_int("max-tokens").map(|n| n as u32);
+                    max_tokens = parse_opt_max_tokens(&opts)?.flatten();
                     temperature = opts.opt_f64("temperature");
                     system = opts.opt_str("system");
                     reasoning_effort = opts.opt_name("reasoning-effort");
@@ -767,15 +767,16 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
             // and tool-loop (run_tool_loop) branches below. Bound here so the guard
             // outlives the dispatch.
             let _tele = install_call_telemetry(args.get(1).and_then(|v| v.as_map_rc()).as_ref());
+            let timeout_ms = opt_timeout_ms(args.get(1));
 
             if tools.is_empty() || tool_mode == "none" {
                 // Simple chat without tools
                 let mut request = ChatRequest::new(model, messages);
-                request.max_tokens = max_tokens.or(Some(4096));
+                request.max_tokens = max_tokens;
                 request.temperature = temperature;
                 request.system = system;
                 request.reasoning_effort = reasoning_effort;
-                request.timeout_ms = opt_timeout_ms(args.get(1));
+                request.timeout_ms = timeout_ms;
                 let _conv = conv_scope.open();
 
                 // Native provider work in root-main and spawned tasks suspends on
@@ -808,7 +809,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
                 // branch, so the dispatcher drives `__agent-step`/`__agent-exec-tools`
                 // instead (see the `llm/chat` prelude entry, sema-eval/prelude.rs).
                 let tool_schemas = build_tool_schemas(&tools)?;
-                let (result, _msgs) = run_tool_loop(
+                let outcome = run_tool_loop(
                     ctx,
                     messages,
                     model,
@@ -816,6 +817,8 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
                     temperature,
                     system,
                     reasoning_effort,
+                    timeout_ms,
+                    sema_core::OnMaxTokens::Return,
                     &tools,
                     &tool_schemas,
                     max_tool_rounds,
@@ -825,7 +828,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
                     None, // agent_name
                     conv_scope,
                 )?;
-                Ok(NativeOutcome::Return(Value::string(&result)))
+                Ok(NativeOutcome::Return(Value::string(&outcome.content)))
             }
         },
     );
@@ -901,6 +904,52 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
         Ok(Value::map(map))
     });
 
+    // (llm/model-info model) or (llm/model-info provider model)
+    register_fn(env, "llm/model-info", |args| {
+        let info = match args.len() {
+            1 => {
+                let model = args.str_at(0, "llm/model-info")?;
+                pricing::model_info(model)
+            }
+            2 => {
+                let provider = args[0]
+                    .as_keyword()
+                    .or_else(|| args[0].as_str().map(str::to_string))
+                    .ok_or_else(|| {
+                        SemaError::type_error("keyword or string", args[0].type_name())
+                    })?;
+                let model = args.str_at(1, "llm/model-info")?;
+                pricing::model_info_for(&provider, model)
+            }
+            n => return Err(SemaError::arity("llm/model-info", "1-2", n)),
+        };
+        let Some(info) = info else {
+            return Ok(Value::nil());
+        };
+        let mut map = BTreeMap::new();
+        map.insert(Value::keyword("input-cost"), Value::float(info.input_cost));
+        map.insert(
+            Value::keyword("output-cost"),
+            Value::float(info.output_cost),
+        );
+        if let Some(v) = info.cache_read_cost {
+            map.insert(Value::keyword("cache-read-cost"), Value::float(v));
+        }
+        if let Some(v) = info.cache_write_cost {
+            map.insert(Value::keyword("cache-write-cost"), Value::float(v));
+        }
+        if let Some(v) = info.limits.context_window {
+            map.insert(Value::keyword("context-window"), Value::int(v as i64));
+        }
+        if let Some(v) = info.limits.input_limit {
+            map.insert(Value::keyword("input-limit"), Value::int(v as i64));
+        }
+        if let Some(v) = info.limits.output_limit {
+            map.insert(Value::keyword("output-limit"), Value::int(v as i64));
+        }
+        Ok(Value::map(map))
+    });
+
     register_fn(env, "llm/providers", |_args| {
         let names = PROVIDER_REGISTRY.with(|reg| reg.borrow().provider_names());
         Ok(Value::list(
@@ -971,11 +1020,17 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
 
         let mut model = String::new();
         let mut max_length: Option<u32> = None;
+        let mut max_tokens: Option<u32> = None;
+        let mut temperature: Option<f64> = None;
+        let mut reasoning_effort: Option<String> = None;
         let mut style = "paragraph".to_string();
 
         if let Some(opts) = args.get(1).and_then(|v| v.as_map_rc()) {
             model = opts.opt_str("model").unwrap_or_default();
             max_length = opts.opt_int("max-length").map(|n| n as u32);
+            max_tokens = parse_opt_max_tokens(&opts)?.flatten();
+            temperature = opts.opt_f64("temperature");
+            reasoning_effort = opts.opt_name("reasoning-effort");
             if let Some(s) = opts.opt_str("style") {
                 style = s;
             }
@@ -996,7 +1051,10 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
         let messages = vec![ChatMessage::new("user", text)];
         let mut request = ChatRequest::new(model, messages);
         request.system = Some(system);
-        request.max_tokens = Some(4096);
+        request.max_tokens = max_tokens;
+        request.temperature = temperature;
+        request.reasoning_effort = reasoning_effort;
+        request.timeout_ms = opt_timeout_ms(args.get(1));
 
         // Runtime roots and spawned tasks suspend on an External wait; only a
         // host call uses the synchronous adapter.
@@ -1024,8 +1082,14 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
         let text_b = args.str_at(1, "llm/compare")?;
 
         let mut model = String::new();
+        let mut max_tokens: Option<u32> = None;
+        let mut temperature: Option<f64> = None;
+        let mut reasoning_effort: Option<String> = None;
         if let Some(opts) = args.get(2).and_then(|v| v.as_map_rc()) {
             model = opts.opt_str("model").unwrap_or_default();
+            max_tokens = parse_opt_max_tokens(&opts)?.flatten();
+            temperature = opts.opt_f64("temperature");
+            reasoning_effort = opts.opt_name("reasoning-effort");
         }
 
         let system =
@@ -1040,6 +1104,10 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
         let messages = vec![ChatMessage::new("user", &user_msg)];
         let mut request = ChatRequest::new(model, messages);
         request.system = Some(system);
+        request.max_tokens = max_tokens;
+        request.temperature = temperature;
+        request.reasoning_effort = reasoning_effort;
+        request.timeout_ms = opt_timeout_ms(args.get(2));
 
         // Parse the comparison JSON out of the reply. Shared by the sync and
         // async paths.

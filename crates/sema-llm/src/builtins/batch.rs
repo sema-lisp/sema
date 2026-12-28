@@ -208,14 +208,32 @@ pub(super) fn register(env: &Env) {
         let mut temperature = None;
         let mut system = None;
         let mut reasoning_effort = None;
+        let mut num_ctx = None;
+        let mut prompt_cache_opt = None;
+        let mut conv_id_opt = None;
+        let mut keep_alive = None;
         if let Some(opts) = args.get(2).and_then(Value::as_map_rc) {
             model = opts.opt_str("model").unwrap_or_default();
             max_tokens = parse_opt_max_tokens(&opts)?.flatten();
             temperature = opts.opt_f64("temperature");
             system = opts.opt_str("system");
             reasoning_effort = opts.opt_name("reasoning-effort");
+            num_ctx = parse_opt_positive_u32(&opts, "num-ctx")?.flatten();
+            prompt_cache_opt = parse_opt_prompt_cache(&opts)?.flatten();
+            conv_id_opt = opts.opt_str("conversation-id");
+            keep_alive = parse_opt_keep_alive(&opts)?.flatten();
         }
         let timeout_ms = opt_timeout_ms(args.get(2));
+        let prompt_cache = prompt_cache_opt.unwrap_or_else(|| {
+            if system.is_some() {
+                crate::types::PromptCacheMode::On { ttl: None }
+            } else {
+                crate::types::PromptCacheMode::Off
+            }
+        });
+        let batch_cache_key = prompt_cache
+            .is_enabled()
+            .then(|| conv_id_opt.unwrap_or_else(sema_otel::new_conversation_id));
 
         let prompts = items
             .iter()
@@ -237,6 +255,10 @@ pub(super) fn register(env: &Env) {
                 request.system = system.clone();
                 request.reasoning_effort = reasoning_effort.clone();
                 request.timeout_ms = timeout_ms;
+                request.num_ctx = num_ctx;
+                request.prompt_cache = prompt_cache.clone();
+                request.prompt_cache_key = batch_cache_key.clone();
+                request.keep_alive = keep_alive.clone();
                 request
             })
             .collect::<Vec<_>>();
@@ -301,6 +323,10 @@ pub(super) fn register(env: &Env) {
         let mut temperature = None;
         let mut system = None;
         let mut reasoning_effort = None;
+        let mut num_ctx = None;
+        let mut prompt_cache_opt = None;
+        let mut conv_id_opt = None;
+        let mut keep_alive = None;
 
         if let Some(opts_val) = args.get(1) {
             if let Some(opts) = opts_val.as_map_rc() {
@@ -309,9 +335,23 @@ pub(super) fn register(env: &Env) {
                 temperature = opts.opt_f64("temperature");
                 system = opts.opt_str("system");
                 reasoning_effort = opts.opt_name("reasoning-effort");
+                num_ctx = parse_opt_positive_u32(&opts, "num-ctx")?.flatten();
+                prompt_cache_opt = parse_opt_prompt_cache(&opts)?.flatten();
+                conv_id_opt = opts.opt_str("conversation-id");
+                keep_alive = parse_opt_keep_alive(&opts)?.flatten();
             }
         }
         let timeout_ms = opt_timeout_ms(args.get(1));
+        let prompt_cache = prompt_cache_opt.unwrap_or_else(|| {
+            if system.is_some() {
+                crate::types::PromptCacheMode::On { ttl: None }
+            } else {
+                crate::types::PromptCacheMode::Off
+            }
+        });
+        let batch_cache_key = prompt_cache
+            .is_enabled()
+            .then(|| conv_id_opt.unwrap_or_else(sema_otel::new_conversation_id));
 
         let requests: Vec<ChatRequest> = prompts
             .iter()
@@ -327,6 +367,10 @@ pub(super) fn register(env: &Env) {
                 req.system = system.clone();
                 req.reasoning_effort = reasoning_effort.clone();
                 req.timeout_ms = timeout_ms;
+                req.num_ctx = num_ctx;
+                req.prompt_cache = prompt_cache.clone();
+                req.prompt_cache_key = batch_cache_key.clone();
+                req.keep_alive = keep_alive.clone();
                 req
             })
             .collect();

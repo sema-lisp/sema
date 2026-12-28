@@ -6,7 +6,7 @@ returns: "string"
 see_also: ["llm/chat", "llm/stream", "llm/extract", "llm/send"]
 ---
 
-Send a single prompt to the default provider and return the completion text. The first argument is a prompt string (or a prompt value). The optional opts map accepts `:model`, `:max-tokens` (omit to use the model's output limit), `:temperature`, `:system`, `:reasoning-effort`, and `:timeout`. Tracks token usage.
+Send a single prompt to the default provider and return the completion text. The first argument is a prompt string (or a prompt value). The optional opts map accepts `:model`, `:max-tokens` (omit to use the model's output limit), `:temperature`, `:system`, `:reasoning-effort`, `:timeout`, `:num-ctx`, `:keep-alive` (Ollama), and `:prompt-cache` (defaults to off for single-shot calls; pass `#t`/`:auto` or `{:ttl "1h"}` to opt in). Tracks token usage.
 
 This is the simplest LLM call — one stateless prompt in, one string out, no
 conversation history. Reach for `llm/chat` when you need multi-turn context or

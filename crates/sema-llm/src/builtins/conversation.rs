@@ -413,12 +413,22 @@ pub(super) fn register(env: &Env) {
         let mut max_tokens = None;
         let mut system = None;
         let mut reasoning_effort = None;
+        let mut num_ctx = None;
+        let mut prompt_cache = crate::types::PromptCacheMode::On { ttl: None };
+        let mut conv_id_opt = None;
+        let mut keep_alive = None;
         if let Some(opts_val) = args.get(2) {
             if let Some(opts) = opts_val.as_map_rc() {
                 temperature = opts.opt_f64("temperature");
                 max_tokens = parse_opt_max_tokens(&opts)?.flatten();
                 system = opts.opt_str("system");
                 reasoning_effort = opts.opt_name("reasoning-effort");
+                num_ctx = parse_opt_positive_u32(&opts, "num-ctx")?.flatten();
+                if let Some(pc) = parse_opt_prompt_cache(&opts)?.flatten() {
+                    prompt_cache = pc;
+                }
+                conv_id_opt = opts.opt_str("conversation-id");
+                keep_alive = parse_opt_keep_alive(&opts)?.flatten();
             }
         }
 
@@ -430,12 +440,22 @@ pub(super) fn register(env: &Env) {
             .collect();
         chat_messages.push(ChatMessage::new("user", user_msg.clone()));
 
+        let prompt_cache_key = if prompt_cache.is_enabled() {
+            conv_id_opt.or_else(|| conv.metadata.get("conversation-id").cloned())
+        } else {
+            None
+        };
+
         let mut request = ChatRequest::new(conv.model.clone(), chat_messages);
         request.temperature = temperature;
         request.max_tokens = max_tokens;
         request.system = system;
         request.reasoning_effort = reasoning_effort;
         request.timeout_ms = opt_timeout_ms(args.get(2));
+        request.num_ctx = num_ctx;
+        request.prompt_cache = prompt_cache;
+        request.prompt_cache_key = prompt_cache_key;
+        request.keep_alive = keep_alive;
 
         // Build the new conversation (user message + assistant reply appended).
         // Shared by the sync and async paths — conversation state mutation (the
@@ -807,11 +827,21 @@ pub(super) fn register(env: &Env) {
         let mut temperature = None;
         let mut max_tokens = None;
         let mut reasoning_effort = None;
+        let mut num_ctx = None;
+        let mut prompt_cache = crate::types::PromptCacheMode::On { ttl: None };
+        let mut conv_id_opt = None;
+        let mut keep_alive = None;
         if let Some(opts_val) = args.get(3) {
             if let Some(opts) = opts_val.as_map_rc() {
                 temperature = opts.opt_f64("temperature");
                 max_tokens = parse_opt_max_tokens(&opts)?.flatten();
                 reasoning_effort = opts.opt_name("reasoning-effort");
+                num_ctx = parse_opt_positive_u32(&opts, "num-ctx")?.flatten();
+                if let Some(pc) = parse_opt_prompt_cache(&opts)?.flatten() {
+                    prompt_cache = pc;
+                }
+                conv_id_opt = opts.opt_str("conversation-id");
+                keep_alive = parse_opt_keep_alive(&opts)?.flatten();
             }
         }
 
@@ -824,12 +854,22 @@ pub(super) fn register(env: &Env) {
             .collect();
         chat_messages.push(ChatMessage::new("user", user_msg.clone()));
 
+        let prompt_cache_key = if prompt_cache.is_enabled() {
+            conv_id_opt.or_else(|| conv.metadata.get("conversation-id").cloned())
+        } else {
+            None
+        };
+
         let mut request = ChatRequest::new(conv.model.clone(), chat_messages);
         request.temperature = temperature;
         request.max_tokens = max_tokens;
         request.system = Some(system_override);
         request.reasoning_effort = reasoning_effort;
         request.timeout_ms = opt_timeout_ms(args.get(3));
+        request.num_ctx = num_ctx;
+        request.prompt_cache = prompt_cache;
+        request.prompt_cache_key = prompt_cache_key;
+        request.keep_alive = keep_alive;
 
         // Build new conversation preserving the original system message (not the
         // override). Shared by the sync and async paths — conversation state

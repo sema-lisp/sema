@@ -203,6 +203,9 @@ pub(super) struct ExtractConfig {
     pub(super) temperature: Option<f64>,
     pub(super) reasoning_effort: Option<String>,
     pub(super) timeout_ms: Option<u64>,
+    pub(super) num_ctx: Option<u32>,
+    pub(super) prompt_cache: crate::types::PromptCacheMode,
+    pub(super) keep_alive: Option<serde_json::Value>,
     pub(super) messages: Vec<ChatMessage>,
     pub(super) validate: bool,
     pub(super) max_retries: u32,
@@ -220,6 +223,9 @@ pub(super) fn extract_reask_request(
     request.temperature = cfg.temperature;
     request.reasoning_effort = cfg.reasoning_effort.clone();
     request.timeout_ms = cfg.timeout_ms;
+    request.num_ctx = cfg.num_ctx;
+    request.prompt_cache = cfg.prompt_cache.clone();
+    request.keep_alive = cfg.keep_alive.clone();
     request.system = Some(if cfg.reask {
         format_reask_prompt(
             last_response_content,
@@ -560,6 +566,9 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
         let mut max_tokens = None;
         let mut temperature = None;
         let mut reasoning_effort = None;
+        let mut num_ctx = None;
+        let mut prompt_cache = crate::types::PromptCacheMode::Off;
+        let mut keep_alive = None;
         let mut validate = true;
         let mut max_retries: u32 = 2;
         let mut reask = true;
@@ -569,6 +578,11 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
                 max_tokens = parse_opt_max_tokens(&opts)?.flatten();
                 temperature = opts.opt_f64("temperature");
                 reasoning_effort = opts.opt_name("reasoning-effort");
+                num_ctx = parse_opt_positive_u32(&opts, "num-ctx")?.flatten();
+                if let Some(pc) = parse_opt_prompt_cache(&opts)?.flatten() {
+                    prompt_cache = pc;
+                }
+                keep_alive = parse_opt_keep_alive(&opts)?.flatten();
                 if let Some(v) = opts.get(&Value::keyword("validate")) {
                     validate = v.is_truthy();
                 }
@@ -590,6 +604,9 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
         request.temperature = temperature;
         request.reasoning_effort = reasoning_effort.clone();
         request.timeout_ms = timeout_ms;
+        request.num_ctx = num_ctx;
+        request.prompt_cache = prompt_cache.clone();
+        request.keep_alive = keep_alive.clone();
 
         let cfg = ExtractConfig {
             schema,
@@ -600,6 +617,9 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
             temperature,
             reasoning_effort,
             timeout_ms,
+            num_ctx,
+            prompt_cache,
+            keep_alive,
             messages,
             validate,
             max_retries,
@@ -683,12 +703,20 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
             let mut max_tokens = None;
             let mut temperature = None;
             let mut reasoning_effort = None;
+            let mut num_ctx = None;
+            let mut prompt_cache = crate::types::PromptCacheMode::Off;
+            let mut keep_alive = None;
             if let Some(opts_val) = args.get(2) {
                 if let Some(opts) = opts_val.as_map_rc() {
                     model = opts.opt_str("model").unwrap_or_default();
                     max_tokens = parse_opt_max_tokens(&opts)?.flatten();
                     temperature = opts.opt_f64("temperature");
                     reasoning_effort = opts.opt_name("reasoning-effort");
+                    num_ctx = parse_opt_positive_u32(&opts, "num-ctx")?.flatten();
+                    if let Some(pc) = parse_opt_prompt_cache(&opts)?.flatten() {
+                        prompt_cache = pc;
+                    }
+                    keep_alive = parse_opt_keep_alive(&opts)?.flatten();
                 }
             }
 
@@ -699,6 +727,9 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
             request.temperature = temperature;
             request.reasoning_effort = reasoning_effort;
             request.timeout_ms = opt_timeout_ms(args.get(2));
+            request.num_ctx = num_ctx;
+            request.prompt_cache = prompt_cache;
+            request.keep_alive = keep_alive;
 
             #[cfg(not(target_arch = "wasm32"))]
             {
@@ -748,12 +779,20 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
         let mut max_tokens = None;
         let mut temperature = None;
         let mut reasoning_effort = None;
+        let mut num_ctx = None;
+        let mut prompt_cache = crate::types::PromptCacheMode::Off;
+        let mut keep_alive = None;
         if let Some(opts_val) = args.get(2) {
             if let Some(opts) = opts_val.as_map_rc() {
                 model = opts.opt_str("model").unwrap_or_default();
                 max_tokens = parse_opt_max_tokens(&opts)?.flatten();
                 temperature = opts.opt_f64("temperature");
                 reasoning_effort = opts.opt_name("reasoning-effort");
+                num_ctx = parse_opt_positive_u32(&opts, "num-ctx")?.flatten();
+                if let Some(pc) = parse_opt_prompt_cache(&opts)?.flatten() {
+                    prompt_cache = pc;
+                }
+                keep_alive = parse_opt_keep_alive(&opts)?.flatten();
             }
         }
 
@@ -763,6 +802,9 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
         request.temperature = temperature;
         request.reasoning_effort = reasoning_effort;
         request.timeout_ms = opt_timeout_ms(args.get(2));
+        request.num_ctx = num_ctx;
+        request.prompt_cache = prompt_cache;
+        request.keep_alive = keep_alive;
 
         // Shape the response into a category keyword (if it matched a keyword in the
         // original list) or string. Shared by the sync and async paths.

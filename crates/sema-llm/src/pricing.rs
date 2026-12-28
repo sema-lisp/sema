@@ -205,6 +205,8 @@ pub fn model_info(model: &str) -> Option<ModelInfo> {
             Some(mut info) => {
                 info.input_cost = input_cost;
                 info.output_cost = output_cost;
+                info.cache_read_cost = None;
+                info.cache_write_cost = None;
                 info
             }
             None => ModelInfo {
@@ -227,6 +229,8 @@ pub fn model_info_for(provider: &str, model: &str) -> Option<ModelInfo> {
             Some(mut info) => {
                 info.input_cost = input_cost;
                 info.output_cost = output_cost;
+                info.cache_read_cost = None;
+                info.cache_write_cost = None;
                 info
             }
             None => ModelInfo {
@@ -268,31 +272,56 @@ pub fn model_pricing_for(provider: &str, model: &str) -> Option<(f64, f64)> {
     lookup_embedded_info_for(provider, model).map(|i| (i.input_cost, i.output_cost))
 }
 
-fn cost_from(prices: (f64, f64), usage: &Usage) -> f64 {
-    let (input, output) = prices;
-    (usage.prompt_tokens as f64 * input + usage.completion_tokens as f64 * output) / 1_000_000.0
+/// Compute `(prompt_cost, completion_cost)` in USD, pricing prompt-cache read and
+/// write tokens according to provider accounting semantics:
+/// - Additive (Anthropic): `prompt_tokens` excludes cache read/write tokens.
+/// - Inclusive (OpenAI, Gemini, xAI, Mistral, Moonshot, Groq, gateways):
+///   `cache_read_input_tokens` (and any `cache_creation_input_tokens`) are a subset
+///   of `prompt_tokens`.
+fn cost_split_from(info: ModelInfo, provider: &str, usage: &Usage) -> (f64, f64) {
+    let prompt_cost =
+        if usage.cache_read_input_tokens == 0 && usage.cache_creation_input_tokens == 0 {
+            usage.prompt_tokens as f64 * info.input_cost / 1_000_000.0
+        } else {
+            let cache_read_rate = info.cache_read_cost.unwrap_or(info.input_cost * 0.10);
+            let cache_write_rate = info.cache_write_cost.unwrap_or(info.input_cost * 1.25);
+            let uncached_prompt_tokens =
+                if crate::context::is_additive_cache_provider(provider, &usage.model) {
+                    usage.prompt_tokens
+                } else {
+                    usage.prompt_tokens.saturating_sub(
+                        usage
+                            .cache_read_input_tokens
+                            .saturating_add(usage.cache_creation_input_tokens),
+                    )
+                };
+            (uncached_prompt_tokens as f64 * info.input_cost
+                + usage.cache_read_input_tokens as f64 * cache_read_rate
+                + usage.cache_creation_input_tokens as f64 * cache_write_rate)
+                / 1_000_000.0
+        };
+    let completion_cost = usage.completion_tokens as f64 * info.output_cost / 1_000_000.0;
+    (prompt_cost, completion_cost)
 }
 
 /// Calculate cost in USD from usage, using the canonical first-party price.
 pub fn calculate_cost(usage: &Usage) -> Option<f64> {
-    model_pricing(&usage.model).map(|prices| cost_from(prices, usage))
+    model_info(&usage.model).map(|info| {
+        let (prompt, completion) = cost_split_from(info, "", usage);
+        prompt + completion
+    })
 }
 
 /// Provider-aware cost: like [`calculate_cost`] but prices the model as served by `provider`.
 pub fn calculate_cost_for(provider: &str, usage: &Usage) -> Option<f64> {
-    model_pricing_for(provider, &usage.model).map(|prices| cost_from(prices, usage))
+    calculate_cost_split_for(provider, usage).map(|(prompt, completion)| prompt + completion)
 }
 
 /// Provider-aware cost split: `(prompt_cost, completion_cost)` in USD. Used to surface the
 /// per-direction breakdown some backends (OpenInference `llm.cost.prompt`/`.completion`)
 /// expect, alongside the combined total from [`calculate_cost_for`].
 pub fn calculate_cost_split_for(provider: &str, usage: &Usage) -> Option<(f64, f64)> {
-    model_pricing_for(provider, &usage.model).map(|(input, output)| {
-        (
-            usage.prompt_tokens as f64 * input / 1_000_000.0,
-            usage.completion_tokens as f64 * output / 1_000_000.0,
-        )
-    })
+    model_info_for(provider, &usage.model).map(|info| cost_split_from(info, provider, usage))
 }
 
 /// Set custom pricing for a model pattern (substring match), overriding the embedded snapshot.
@@ -512,5 +541,56 @@ mod tests {
         assert_eq!(only_input.input_window(), Some(128_000));
 
         assert_eq!(ModelLimits::default().input_window(), None);
+    }
+
+    #[test]
+    fn test_cache_aware_cost_anthropic_additive() {
+        // claude-sonnet-4-6: input=$3.0, output=$15.0, cache_read=$0.3, cache_write=$3.75
+        let usage = Usage {
+            prompt_tokens: 1_000,
+            completion_tokens: 500,
+            model: "claude-sonnet-4-6".to_string(),
+            cache_read_input_tokens: 100_000,
+            cache_creation_input_tokens: 20_000,
+        };
+        // prompt_cost = (1_000*3.0 + 100_000*0.3 + 20_000*3.75) / 1e6 = 0.108
+        // completion_cost = (500*15.0) / 1e6 = 0.0075
+        let (prompt, completion) = calculate_cost_split_for("anthropic", &usage).unwrap();
+        assert!((prompt - 0.108).abs() < 1e-12, "prompt={prompt}");
+        assert!(
+            (completion - 0.0075).abs() < 1e-12,
+            "completion={completion}"
+        );
+        let total = calculate_cost_for("anthropic", &usage).unwrap();
+        assert!((total - 0.1155).abs() < 1e-12, "total={total}");
+        // Canonical (provider == "") infers Anthropic additive semantics from "claude-*" prefix.
+        let canonical = calculate_cost(&usage).unwrap();
+        assert!((canonical - 0.1155).abs() < 1e-12, "canonical={canonical}");
+    }
+
+    #[test]
+    fn test_cache_aware_cost_openai_inclusive() {
+        let info = model_info_for("openai", "gpt-5.5").expect("gpt-5.5 info");
+        let cache_read_rate = info.cache_read_cost.unwrap_or(info.input_cost * 0.10);
+        let usage = Usage {
+            prompt_tokens: 100_000,
+            completion_tokens: 1_000,
+            model: "gpt-5.5".to_string(),
+            cache_read_input_tokens: 80_000,
+            cache_creation_input_tokens: 0,
+        };
+        let expected_prompt = (20_000.0 * info.input_cost + 80_000.0 * cache_read_rate) / 1e6;
+        let expected_completion = 1_000.0 * info.output_cost / 1e6;
+        let (prompt, completion) = calculate_cost_split_for("openai", &usage).unwrap();
+        assert!(
+            (prompt - expected_prompt).abs() < 1e-12,
+            "prompt={prompt}, expected={expected_prompt}"
+        );
+        assert!(
+            (completion - expected_completion).abs() < 1e-12,
+            "completion={completion}, expected={expected_completion}"
+        );
+        // Must be strictly cheaper than uncached 100K tokens.
+        assert!(prompt < 100_000.0 * info.input_cost / 1e6);
     }
 }

@@ -2350,3 +2350,211 @@ fn agent_run_reactive_overflow_compacts_single_oversized_tool_turn() {
         retry_text.len()
     );
 }
+
+// ── PR 3: Prompt caching policy, cache-aware cost accounting, keep-alive ─────
+
+#[test]
+fn prompt_cache_default_scope_and_overrides() {
+    use sema_llm::types::PromptCacheMode;
+
+    let fake = FakeProvider::builder("fake")
+        .model("fake-model")
+        .reply("a1") // agent default ON
+        .reply("a2") // agent with :prompt-cache {:ttl "1h"}
+        .reply("a3") // per-run override :prompt-cache #f
+        .reply("c1") // single-shot llm/complete default OFF
+        .reply("c2") // single-shot llm/complete opt-in {:ttl "1h"}
+        .reply("s1") // conversation/say default ON
+        .reply("b1") // llm/batch with :system -> ON (item 1)
+        .reply("b2") // llm/batch with :system -> ON (item 2)
+        .reply("b3") // llm/batch without :system -> OFF
+        .build();
+    let src = r#"
+        (defagent default-bot {:model "fake-model" :system "sys"})
+        (defagent ttl-bot {:model "fake-model" :system "sys" :prompt-cache {:ttl "1h"}})
+        (agent/run default-bot "hi" {:conversation-id "conv-agent-1"})
+        (agent/run ttl-bot "hi2" {:conversation-id "conv-agent-2"})
+        (agent/run ttl-bot "hi3" {:prompt-cache #f :conversation-id "conv-agent-3"})
+        (llm/complete "one-shot")
+        (llm/complete "one-shot-cached" {:system "big doc" :prompt-cache {:ttl "1h"} :conversation-id "conv-c2"})
+        (let ((conv (conversation/new {:model "fake-model" :conversation-id "conv-s1"})))
+          (conversation/say conv "hello"))
+        (llm/batch ["p1" "p2"] {:system "shared system"})
+        (llm/batch ["p3"])
+        "done"
+    "#;
+    let (res, rec) = eval_with_fake(src, fake);
+    assert_eq!(
+        res.expect("prompt-cache run succeeds").as_str(),
+        Some("done")
+    );
+    let reqs = rec.requests();
+    assert_eq!(reqs.len(), 9);
+
+    // 0: agent default -> On { ttl: None }, key = conv-agent-1
+    assert_eq!(reqs[0].prompt_cache, PromptCacheMode::On { ttl: None });
+    assert_eq!(reqs[0].prompt_cache_key.as_deref(), Some("conv-agent-1"));
+
+    // 1: agent {:ttl "1h"} -> On { ttl: Some("1h") }, key = conv-agent-2
+    assert_eq!(
+        reqs[1].prompt_cache,
+        PromptCacheMode::On {
+            ttl: Some("1h".into())
+        }
+    );
+    assert_eq!(reqs[1].prompt_cache_key.as_deref(), Some("conv-agent-2"));
+
+    // 2: per-run :prompt-cache #f overrides agent -> Off, no key
+    assert_eq!(reqs[2].prompt_cache, PromptCacheMode::Off);
+    assert_eq!(reqs[2].prompt_cache_key, None);
+
+    // 3: single-shot llm/complete -> Off
+    assert_eq!(reqs[3].prompt_cache, PromptCacheMode::Off);
+    assert_eq!(reqs[3].prompt_cache_key, None);
+
+    // 4: single-shot llm/complete explicit opt-in -> On { ttl: Some("1h") }
+    assert_eq!(
+        reqs[4].prompt_cache,
+        PromptCacheMode::On {
+            ttl: Some("1h".into())
+        }
+    );
+    assert_eq!(reqs[4].prompt_cache_key.as_deref(), Some("conv-c2"));
+
+    // 5: conversation/say -> On { ttl: None }, inherits conversation-id
+    assert_eq!(reqs[5].prompt_cache, PromptCacheMode::On { ttl: None });
+    assert_eq!(reqs[5].prompt_cache_key.as_deref(), Some("conv-s1"));
+
+    // 6 & 7: llm/batch with :system -> On { ttl: None } with ONE shared batch key
+    assert_eq!(reqs[6].prompt_cache, PromptCacheMode::On { ttl: None });
+    assert_eq!(reqs[7].prompt_cache, PromptCacheMode::On { ttl: None });
+    assert!(reqs[6].prompt_cache_key.is_some());
+    assert_eq!(reqs[6].prompt_cache_key, reqs[7].prompt_cache_key);
+
+    // 8: llm/batch without :system -> Off
+    assert_eq!(reqs[8].prompt_cache, PromptCacheMode::Off);
+    assert_eq!(reqs[8].prompt_cache_key, None);
+}
+
+#[test]
+fn cache_aware_cost_accounting_for_anthropic_and_openai() {
+    // 1. Anthropic additive semantics (claude-sonnet-4-6: input=$3, output=$15, read=$0.3, write=$3.75)
+    let fake_anth = FakeProvider::builder("anthropic")
+        .model("claude-sonnet-4-6")
+        .reply_with_cache_usage("cached reply", 1_000, 500, 100_000, 20_000)
+        .build();
+    let src_anth = r#"
+        (defagent bot {:model "claude-sonnet-4-6"})
+        (let ((r (agent/run bot "hi" {})))
+          (list (:cost-usd (:usage r))
+                (:cache-read-tokens (:usage r))
+                (:cache-creation-tokens (:usage r))
+                (:cost-usd (llm/session-usage))))
+    "#;
+    let (res_a, _) = eval_with_fake(src_anth, fake_anth);
+    let items_a = res_a.expect("anthropic cache cost run");
+    let seq_a = items_a.as_seq().unwrap();
+    // (1_000*3 + 100_000*0.3 + 20_000*3.75 + 500*15) / 1e6 = 0.1155
+    let expected_anth = 0.1155;
+    let run_cost = seq_a[0].as_float().expect("run cost float");
+    assert!(
+        (run_cost - expected_anth).abs() < 1e-9,
+        "anthropic run cost={run_cost}, expected={expected_anth}"
+    );
+    assert_eq!(seq_a[1].as_int(), Some(100_000));
+    assert_eq!(seq_a[2].as_int(), Some(20_000));
+    let session_cost = seq_a[3].as_float().expect("session cost float");
+    assert!((session_cost - expected_anth).abs() < 1e-9);
+
+    // 2. OpenAI inclusive semantics (gpt-5.5: cached_tokens is a subset of prompt_tokens)
+    let info = sema_llm::pricing::model_info_for("openai", "gpt-5.5").expect("gpt-5.5 info");
+    let read_rate = info.cache_read_cost.unwrap_or(info.input_cost * 0.10);
+    let expected_oai =
+        (20_000.0 * info.input_cost + 80_000.0 * read_rate + 1_000.0 * info.output_cost) / 1e6;
+
+    let fake_oai = FakeProvider::builder("openai")
+        .model("gpt-5.5")
+        .reply_with_cache_usage("cached openai", 100_000, 1_000, 80_000, 0)
+        .build();
+    let src_oai = r#"
+        (defagent bot {:model "gpt-5.5"})
+        (:cost-usd (:usage (agent/run bot "hi" {})))
+    "#;
+    let (res_o, _) = eval_with_fake(src_oai, fake_oai);
+    let oai_cost = res_o
+        .expect("openai cache cost run")
+        .as_float()
+        .expect("openai cost float");
+    assert!(
+        (oai_cost - expected_oai).abs() < 1e-9,
+        "openai cost={oai_cost}, expected={expected_oai}"
+    );
+}
+
+#[test]
+fn keep_alive_forwards_to_provider_requests() {
+    let fake = FakeProvider::builder("ollama")
+        .model("gemma4")
+        .reply("ok1")
+        .reply("ok2")
+        .reply("ok3")
+        .build();
+    let src = r#"
+        (defagent local-bot {:model "gemma4" :keep-alive "30m"})
+        (agent/run local-bot "hi")
+        (agent/run local-bot "hi2" {:keep-alive 0})
+        (llm/complete "one-shot" {:keep-alive "15m"})
+    "#;
+    let (res, rec) = eval_with_fake(src, fake);
+    res.expect("keep-alive runs succeed");
+    let reqs = rec.requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0].keep_alive, Some(serde_json::json!("30m")));
+    assert_eq!(reqs[1].keep_alive, Some(serde_json::json!(0)));
+    assert_eq!(reqs[2].keep_alive, Some(serde_json::json!("15m")));
+}
+
+#[test]
+fn compaction_live_prefix_reuses_prompt_cache_and_flat_fallback_disables_it() {
+    use sema_llm::types::PromptCacheMode;
+
+    let fake = FakeProvider::builder("fake")
+        .model("fake-model")
+        .tool_call("c1", "bulk", serde_json::json!({}))
+        // Proactive live-prefix compaction request overflows -> triggers flat fallback
+        .error(LlmError::Api {
+            status: 400,
+            message: "prompt is too long: 210000 tokens > 200000 maximum".into(),
+        })
+        // Flat fallback succeeds
+        .reply("## Objective\nFlat summary")
+        // Final turn succeeds
+        .reply("Done")
+        .build();
+    let src = r#"
+        (deftool bulk "Emit text" {} (lambda () (string/repeat "0123456789" 300)))
+        (defagent bot {:model "fake-model"
+                       :tools [bulk]
+                       :context-window 2000
+                       :compact-at 400
+                       :keep-recent-tokens 100
+                       :keep-alive "30m"
+                       :max-turns 5})
+        (:response (agent/run bot "start" {:conversation-id "conv-compact-cache"}))
+    "#;
+    let (res, rec) = eval_with_fake(src, fake);
+    assert_eq!(res.expect("run succeeds").as_str(), Some("Done"));
+    let reqs = rec.requests();
+    assert_eq!(reqs.len(), 4);
+    // Request 1 (index 1) = live-prefix compaction: keeps prompt_cache ON, conv key, keep_alive.
+    assert_eq!(reqs[1].prompt_cache, PromptCacheMode::On { ttl: None });
+    assert_eq!(
+        reqs[1].prompt_cache_key.as_deref(),
+        Some("conv-compact-cache")
+    );
+    assert_eq!(reqs[1].keep_alive, Some(serde_json::json!("30m")));
+    // Request 2 (index 2) = flat-text fallback: disables prompt_cache, keeps keep_alive.
+    assert_eq!(reqs[2].prompt_cache, PromptCacheMode::Off);
+    assert_eq!(reqs[2].prompt_cache_key, None);
+    assert_eq!(reqs[2].keep_alive, Some(serde_json::json!("30m")));
+}

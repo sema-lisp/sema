@@ -7,7 +7,7 @@
 
 use crate::types::{
     is_max_tokens_stop, ChatMessage, ChatRequest, ChatResponse, ContentBlock, MessageContent,
-    ToolSchema, Usage,
+    PromptCacheMode, ToolSchema, Usage,
 };
 
 /// Default per-tool-result byte limit applied on entry to agent history (50 KiB).
@@ -168,7 +168,9 @@ pub fn truncate_tool_result(text: &str, bounds: ToolResultBounds) -> String {
 /// True when `provider` (or `model` when provider is unknown) reports cache tokens
 /// separately from `prompt_tokens` (Anthropic) rather than as a subset (OpenAI/Gemini/etc.).
 pub fn is_additive_cache_provider(provider: &str, model: &str) -> bool {
-    provider == "anthropic" || (provider.is_empty() && model.starts_with("claude-"))
+    provider == "anthropic"
+        || (provider.is_empty()
+            && (model.starts_with("claude-") || model.starts_with("anthropic/claude-")))
 }
 
 /// Total input tokens consumed by a provider request, handling Anthropic's
@@ -579,6 +581,7 @@ fn compaction_user_prompt(has_prior_checkpoint: bool, is_split_turn: bool) -> St
 /// Primary compaction request builder: sends the unchanged live message prefix
 /// plus one summarization user prompt so providers with prompt caching reuse
 /// the warm cached prefix.
+#[allow(clippy::too_many_arguments)]
 pub fn build_live_prefix_compaction_request(
     model: &str,
     system: Option<&str>,
@@ -587,6 +590,9 @@ pub fn build_live_prefix_compaction_request(
     is_split_turn: bool,
     timeout_ms: Option<u64>,
     num_ctx: Option<u32>,
+    prompt_cache: PromptCacheMode,
+    prompt_cache_key: Option<String>,
+    keep_alive: Option<serde_json::Value>,
 ) -> ChatRequest {
     let has_prior = extract_prior_checkpoint(prefix_messages).is_some();
     let mut messages = prefix_messages.to_vec();
@@ -601,6 +607,9 @@ pub fn build_live_prefix_compaction_request(
     req.max_tokens = Some(4_096);
     req.timeout_ms = timeout_ms;
     req.num_ctx = num_ctx;
+    req.prompt_cache = prompt_cache;
+    req.prompt_cache_key = prompt_cache_key;
+    req.keep_alive = keep_alive;
     req
 }
 
@@ -791,7 +800,8 @@ pub fn serialize_flat_transcript(
 /// Fallback compaction request builder: renders the prefix as one flat-text user
 /// message with no tool schemas, sized to `ratio * input_window` (converting tokens
 /// conservatively at ~3 chars/token so the summary call stays comfortably inside the
-/// window).
+/// window). Disables prompt-cache writes because the rewritten transcript is one-off.
+#[allow(clippy::too_many_arguments)]
 pub fn build_flat_compaction_request(
     model: &str,
     prefix_messages: &[ChatMessage],
@@ -800,6 +810,7 @@ pub fn build_flat_compaction_request(
     input_window: Option<u32>,
     timeout_ms: Option<u64>,
     num_ctx: Option<u32>,
+    keep_alive: Option<serde_json::Value>,
 ) -> ChatRequest {
     let ratio = SHRINK_RATIOS
         .get(attempt)
@@ -826,6 +837,8 @@ pub fn build_flat_compaction_request(
     req.max_tokens = Some(4_096);
     req.timeout_ms = timeout_ms;
     req.num_ctx = num_ctx;
+    req.prompt_cache = PromptCacheMode::Off;
+    req.keep_alive = keep_alive;
     req
 }
 
@@ -1185,5 +1198,42 @@ mod tests {
         let cut_single = find_cut_point(&giant_user, 4_000, true).expect("single-message cut");
         assert_eq!(cut_single.cut_index, 1);
         assert!(find_cut_point(&giant_user, 4_000, false).is_none());
+    }
+
+    #[test]
+    fn compaction_request_builders_apply_prompt_cache_policy() {
+        let msgs = vec![
+            ChatMessage::new("user", "task"),
+            ChatMessage::new("assistant", "done"),
+        ];
+        let live = build_live_prefix_compaction_request(
+            "claude-sonnet-4-6",
+            Some("sys"),
+            &[],
+            &msgs,
+            false,
+            None,
+            None,
+            PromptCacheMode::On { ttl: None },
+            Some("conv-123".into()),
+            Some(serde_json::json!("30m")),
+        );
+        assert_eq!(live.prompt_cache, PromptCacheMode::On { ttl: None });
+        assert_eq!(live.prompt_cache_key.as_deref(), Some("conv-123"));
+        assert_eq!(live.keep_alive, Some(serde_json::json!("30m")));
+
+        let flat = build_flat_compaction_request(
+            "claude-sonnet-4-6",
+            &msgs,
+            false,
+            0,
+            Some(200_000),
+            None,
+            None,
+            Some(serde_json::json!("30m")),
+        );
+        assert_eq!(flat.prompt_cache, PromptCacheMode::Off);
+        assert_eq!(flat.prompt_cache_key, None);
+        assert_eq!(flat.keep_alive, Some(serde_json::json!("30m")));
     }
 }

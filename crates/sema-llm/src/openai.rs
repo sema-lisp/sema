@@ -129,6 +129,36 @@ fn clamp_effort(requested: &str, supported: &[String]) -> String {
         .unwrap_or_else(|| requested.to_string())
 }
 
+/// Clamp a prompt cache routing key to 64 Unicode characters (OpenAI/Mistral/Moonshot/xAI limit).
+fn clamped_cache_key(key: &str) -> Option<String> {
+    let trimmed = key.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(trimmed.chars().take(64).collect())
+}
+
+/// Extract cached prompt tokens across OpenAI (`prompt_tokens_details.cached_tokens`),
+/// Mistral (`num_cached_tokens`), Moonshot/compat (`cached_tokens`), and DeepSeek
+/// (`prompt_cache_hit_tokens`).
+fn merge_openai_usage_json(usage: &mut Usage, u: &serde_json::Value) {
+    usage.merge_json(u, &USAGE_FIELDS);
+    if usage.cache_read_input_tokens == 0 {
+        for ptr in [
+            "/num_cached_tokens",
+            "/cached_tokens",
+            "/prompt_cache_hit_tokens",
+        ] {
+            if let Some(v) = u.pointer(ptr).and_then(|v| v.as_u64()) {
+                if v > 0 {
+                    usage.cache_read_input_tokens = v as u32;
+                    break;
+                }
+            }
+        }
+    }
+}
+
 pub struct OpenAiProvider {
     name: String,
     api_key: String,
@@ -168,6 +198,25 @@ impl OpenAiProvider {
             send_stream_options,
             client: crate::http::create_client(None)?,
         })
+    }
+
+    /// True for providers whose `/chat/completions` endpoint accepts `prompt_cache_key`.
+    /// Never emit this field on Groq, xAI (which uses the `x-grok-conv-id` header), or
+    /// unknown OpenAI-compatible servers that reject unknown body properties with HTTP 400.
+    fn supports_prompt_cache_key(&self) -> bool {
+        is_official_openai_url(&self.base_url) || self.name == "mistral" || self.name == "moonshot"
+    }
+
+    /// Sticky conversation header for xAI prompt-cache routing (`x-grok-conv-id`).
+    fn xai_conv_id_header(&self, request: &ChatRequest) -> Option<String> {
+        if self.name == "xai" && request.prompt_cache.is_enabled() {
+            request
+                .prompt_cache_key
+                .as_deref()
+                .and_then(clamped_cache_key)
+        } else {
+            None
+        }
     }
 
     fn build_request_body(&self, request: &ChatRequest) -> OpenAiRequest {
@@ -303,6 +352,16 @@ impl OpenAiProvider {
             })
         };
 
+        let prompt_cache_key =
+            if request.prompt_cache.is_enabled() && self.supports_prompt_cache_key() {
+                request
+                    .prompt_cache_key
+                    .as_deref()
+                    .and_then(clamped_cache_key)
+            } else {
+                None
+            };
+
         OpenAiRequest {
             model,
             messages,
@@ -315,6 +374,7 @@ impl OpenAiProvider {
             stream: None,
             stream_options: None,
             response_format,
+            prompt_cache_key,
         }
     }
 
@@ -370,17 +430,21 @@ impl OpenAiProvider {
     async fn complete_async(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
         let body = self.build_request_body(&request);
 
-        let resp = crate::http::with_timeout(
+        let mut req_builder = crate::http::with_timeout(
             self.client
                 .post(format!("{}/chat/completions", self.base_url)),
             request.timeout_ms,
         )
         .header("Authorization", format!("Bearer {}", self.api_key))
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| LlmError::Http(e.to_string()))?;
+        .header("Content-Type", "application/json");
+        if let Some(conv_id) = self.xai_conv_id_header(&request) {
+            req_builder = req_builder.header("x-grok-conv-id", conv_id);
+        }
+        let resp = req_builder
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| LlmError::Http(e.to_string()))?;
 
         let resp = crate::http::check_status(resp).await?;
 
@@ -433,12 +497,18 @@ impl OpenAiProvider {
             .usage
             .map(|u| {
                 let cached = u.prompt_tokens_details.as_ref();
+                let cache_read_input_tokens = cached
+                    .map(|d| d.cached_tokens)
+                    .filter(|&v| v > 0)
+                    .or_else(|| (u.num_cached_tokens > 0).then_some(u.num_cached_tokens))
+                    .or_else(|| (u.cached_tokens > 0).then_some(u.cached_tokens))
+                    .unwrap_or(u.prompt_cache_hit_tokens);
                 Usage {
                     prompt_tokens: u.prompt_tokens,
                     completion_tokens: u.completion_tokens,
                     model: api_resp.model.clone(),
                     // cached_tokens is a SUBSET of prompt_tokens (read hits).
-                    cache_read_input_tokens: cached.map(|d| d.cached_tokens).unwrap_or(0),
+                    cache_read_input_tokens,
                     cache_creation_input_tokens: cached.map(|d| d.cache_write_tokens).unwrap_or(0),
                 }
             })
@@ -471,17 +541,21 @@ impl OpenAiProvider {
         // Per-call `:timeout` applies to streaming too — it was only wired
         // into the non-streaming twin, so `llm/stream` and `:on-text` agent
         // rounds silently got the 120s client default.
-        let resp = crate::http::with_timeout(
+        let mut req_builder = crate::http::with_timeout(
             self.client
                 .post(format!("{}/chat/completions", self.base_url)),
             request.timeout_ms,
         )
         .header("Authorization", format!("Bearer {}", self.api_key))
-        .header("Content-Type", "application/json")
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| LlmError::Http(e.to_string()))?;
+        .header("Content-Type", "application/json");
+        if let Some(conv_id) = self.xai_conv_id_header(&request) {
+            req_builder = req_builder.header("x-grok-conv-id", conv_id);
+        }
+        let resp = req_builder
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| LlmError::Http(e.to_string()))?;
 
         let resp = crate::http::check_status(resp).await?;
 
@@ -500,7 +574,7 @@ impl OpenAiProvider {
             if let Ok(chunk) = serde_json::from_str::<serde_json::Value>(data) {
                 // Only the final chunk carries usage.
                 if let Some(u) = chunk.get("usage") {
-                    usage.merge_json(u, &USAGE_FIELDS);
+                    merge_openai_usage_json(&mut usage, u);
                 }
                 // Extract content delta
                 if let Some(choices) = chunk.get("choices").and_then(|c| c.as_array()) {
@@ -617,6 +691,9 @@ struct OpenAiRequest {
     stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<ResponseFormat>,
+    /// Stable prompt-cache routing key (official OpenAI, Mistral, Moonshot only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -693,6 +770,15 @@ struct OpenAiUsage {
     /// OpenAI-compatible providers (Groq/Together/Fireworks/vLLM/OpenRouter).
     #[serde(default)]
     prompt_tokens_details: Option<OpenAiPromptTokensDetails>,
+    /// Mistral reports cached prompt tokens as top-level `num_cached_tokens`.
+    #[serde(default)]
+    num_cached_tokens: u32,
+    /// Moonshot and some OpenAI-compatible servers report top-level `cached_tokens`.
+    #[serde(default)]
+    cached_tokens: u32,
+    /// DeepSeek reports cache hits as top-level `prompt_cache_hit_tokens`.
+    #[serde(default)]
+    prompt_cache_hit_tokens: u32,
 }
 
 #[derive(Deserialize)]
@@ -1195,5 +1281,104 @@ mod tests {
         let json = serde_json::to_value(&body).unwrap();
         assert!(json.get("max_tokens").is_none());
         assert!(json.get("max_completion_tokens").is_none());
+    }
+
+    #[test]
+    fn prompt_cache_key_sent_only_to_supported_providers_and_clamped_to_64_chars() {
+        let long_key = "k".repeat(80);
+        let mut req = ChatRequest::new("gpt-5.4-mini".into(), vec![ChatMessage::new("user", "hi")]);
+        req.prompt_cache = crate::types::PromptCacheMode::On { ttl: None };
+        req.prompt_cache_key = Some(long_key);
+
+        // Supported: official OpenAI, Mistral, Moonshot.
+        let openai = OpenAiProvider::new("k".into(), None, None).unwrap();
+        let mistral = OpenAiProvider::named(
+            "mistral".into(),
+            "k".into(),
+            "https://api.mistral.ai/v1".into(),
+            "mistral-large-latest".into(),
+            false,
+        )
+        .unwrap();
+        let moonshot = OpenAiProvider::named(
+            "moonshot".into(),
+            "k".into(),
+            "https://api.moonshot.ai/v1".into(),
+            "kimi-k2.6".into(),
+            false,
+        )
+        .unwrap();
+        for p in [&openai, &mistral, &moonshot] {
+            let body = p.build_request_body(&req);
+            assert_eq!(body.prompt_cache_key.as_deref().map(str::len), Some(64));
+        }
+
+        // Not sent in body: Groq, xAI (uses x-grok-conv-id header), unknown compat.
+        let groq = OpenAiProvider::named(
+            "groq".into(),
+            "k".into(),
+            "https://api.groq.com/openai/v1".into(),
+            "llama-3.3-70b-versatile".into(),
+            true,
+        )
+        .unwrap();
+        let xai = OpenAiProvider::named(
+            "xai".into(),
+            "k".into(),
+            "https://api.x.ai/v1".into(),
+            "grok-4.3".into(),
+            true,
+        )
+        .unwrap();
+        let compat =
+            OpenAiProvider::new("k".into(), Some("http://localhost:1234/v1".into()), None).unwrap();
+        for p in [&groq, &xai, &compat] {
+            let body = p.build_request_body(&req);
+            assert_eq!(body.prompt_cache_key, None);
+        }
+
+        // xAI sends x-grok-conv-id header instead.
+        assert_eq!(
+            xai.xai_conv_id_header(&req).as_deref().map(str::len),
+            Some(64)
+        );
+        assert_eq!(openai.xai_conv_id_header(&req), None);
+
+        // Disabled prompt_cache suppresses both body key and xAI header.
+        req.prompt_cache = crate::types::PromptCacheMode::Off;
+        assert_eq!(openai.build_request_body(&req).prompt_cache_key, None);
+        assert_eq!(xai.xai_conv_id_header(&req), None);
+    }
+
+    #[test]
+    fn openai_usage_parses_mistral_moonshot_deepseek_cache_fallbacks() {
+        let mistral_json = serde_json::json!({
+            "prompt_tokens": 5000,
+            "completion_tokens": 100,
+            "num_cached_tokens": 4200
+        });
+        let parsed: OpenAiUsage = serde_json::from_value(mistral_json.clone()).unwrap();
+        assert_eq!(parsed.num_cached_tokens, 4200);
+        let mut streamed = Usage::default();
+        merge_openai_usage_json(&mut streamed, &mistral_json);
+        assert_eq!(streamed.cache_read_input_tokens, 4200);
+
+        let moonshot_json = serde_json::json!({
+            "prompt_tokens": 3000,
+            "completion_tokens": 50,
+            "cached_tokens": 2500
+        });
+        let mut streamed2 = Usage::default();
+        merge_openai_usage_json(&mut streamed2, &moonshot_json);
+        assert_eq!(streamed2.cache_read_input_tokens, 2500);
+
+        let deepseek_json = serde_json::json!({
+            "prompt_tokens": 4000,
+            "completion_tokens": 80,
+            "prompt_cache_hit_tokens": 3600
+        });
+        let mut streamed3 = Usage::default();
+        merge_openai_usage_json(&mut streamed3, &deepseek_json);
+        assert_eq!(streamed3.cache_read_input_tokens, 3600);
     }
 }

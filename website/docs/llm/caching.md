@@ -77,3 +77,48 @@ Returns the number of entries cleared.
 ```sema
 (llm/cache-clear)  ; => 0
 ```
+
+## Provider Prompt Caching
+
+Local response caching (`llm/with-cache`) skips the API entirely for identical prompts.
+**Provider prompt caching** is different: it sends requests to the provider with KV-cache
+hints so repeated prefixes (system prompts, tool schemas, prior turns) are billed at the
+provider's cached-input rate instead of being re-prefilled from scratch.
+
+### Default scope
+
+- **Enabled by default** on multi-turn and shared-prefix calls: `agent/run`, `llm/chat`
+  (when `:tools` are active), `conversation/say`, `conversation/say-as`, and
+  `llm/batch` / `llm/pmap` (when `:system` is set).
+- **Off by default** on single-shot calls (`llm/complete`, `llm/stream`, `llm/extract`,
+  `llm/classify`, `llm/summarize`, `llm/compare`, and tool-free `llm/chat`) so one-off
+  Anthropic calls do not pay cache-write surcharges unless requested.
+
+Override on any call or `defagent` with `:prompt-cache`:
+
+```sema
+;; Opt in on a single-shot call with a long shared system prompt
+(llm/complete question {:system long-reference-doc :prompt-cache #t})
+
+;; Request Anthropic's 1-hour cache TTL on an agent
+(defagent analyst {:system long-instructions :tools [search] :prompt-cache {:ttl "1h"}})
+
+;; Disable prompt caching for one run
+(agent/run analyst "quick check" {:prompt-cache #f})
+```
+
+### Provider translation
+
+| Provider | Wire behavior when enabled |
+| --- | --- |
+| **Anthropic** | Attaches `cache_control: {"type": "ephemeral"}` (plus optional `"ttl"`) to up to 4 breakpoints: last tool, system block, and the rolling tail of messages. |
+| **OpenAI (official / Azure), Mistral, Moonshot** | Sends `prompt_cache_key` (clamped to 64 characters) derived from `:conversation-id` or the batch/agent run id. |
+| **xAI** | Sends the `x-grok-conv-id` HTTP header for sticky worker routing. |
+| **Gemini, Groq, Ollama, unknown OpenAI-compatible servers** | Relies on automatic server-side prefix caching without sending unsupported body keys. On Ollama, pair with `:num-ctx` and `:keep-alive` (e.g. `"30m"`) to keep the KV cache resident. |
+
+### Cost accounting
+
+`llm/last-usage`, `llm/session-usage`, `agent/run` `:usage`, and `llm/with-budget`
+price cache read and write tokens using the model's `cache-read-cost` and
+`cache-write-cost` rates from `llm/model-info`, distinguishing Anthropic's additive
+`input_tokens` from OpenAI/Gemini/Groq/xAI/Mistral/Moonshot's inclusive `prompt_tokens`.

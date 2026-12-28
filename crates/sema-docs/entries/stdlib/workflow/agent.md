@@ -18,8 +18,10 @@ cap, default `10`), `:max-tokens` (positive integer output cap; omit for provide
 `:temperature`, `:reasoning-effort`, `:timeout` (milliseconds), `:on-max-tokens` (`:return`,
 `:continue`, or `:error`), `:max-tool-result-bytes` (default `51200`; `nil` for unlimited),
 `:max-tool-result-lines` (default `2000`; `nil` for unlimited), `:compaction` (`:auto`/`#t`
-default, or `:none`/`#f`), `:context-window`, `:compact-at`, `:keep-recent-tokens` (default
-`20000`), `:num-ctx` (Ollama `options.num_ctx`), and `:name` (empty for an anonymous agent).
+default, or `:none`/`#f`), `:context-window`, `:compact-at`, `:keep-recent-tokens` (default `20000`), `:num-ctx`
+(Ollama `options.num_ctx`), `:keep-alive` (Ollama model retention), `:prompt-cache`
+(`#t`/`:auto` default on `agent/run`, `#f`/`:none`, or `{:ttl "1h"}`), and `:name` (empty
+for an anonymous agent).
 
 ```sema
 (deftool get-weather "Get weather" {:city {:type :string}}

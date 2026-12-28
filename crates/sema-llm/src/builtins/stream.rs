@@ -169,6 +169,9 @@ pub(super) fn parse_stream_args(args: &[Value]) -> Result<StreamArgs, SemaError>
     let mut reasoning_effort = None;
     let mut timeout_ms = None;
     let mut num_ctx = None;
+    let mut prompt_cache = crate::types::PromptCacheMode::Off;
+    let mut prompt_cache_key = None;
+    let mut keep_alive = None;
     if let Some(ref opts) = opts_map {
         model = opts.opt_str("model").unwrap_or_default();
         max_tokens = parse_opt_max_tokens(opts)?.flatten();
@@ -177,6 +180,13 @@ pub(super) fn parse_stream_args(args: &[Value]) -> Result<StreamArgs, SemaError>
         reasoning_effort = opts.opt_name("reasoning-effort");
         timeout_ms = parse_opt_timeout_ms(opts)?.flatten();
         num_ctx = parse_opt_positive_u32(opts, "num-ctx")?.flatten();
+        if let Some(pc) = parse_opt_prompt_cache(opts)?.flatten() {
+            prompt_cache = pc;
+        }
+        if prompt_cache.is_enabled() {
+            prompt_cache_key = opts.opt_str("conversation-id");
+        }
+        keep_alive = parse_opt_keep_alive(opts)?.flatten();
     }
 
     let mut request = ChatRequest::new(model, messages);
@@ -186,6 +196,9 @@ pub(super) fn parse_stream_args(args: &[Value]) -> Result<StreamArgs, SemaError>
     request.reasoning_effort = reasoning_effort;
     request.timeout_ms = timeout_ms;
     request.num_ctx = num_ctx;
+    request.prompt_cache = prompt_cache;
+    request.prompt_cache_key = prompt_cache_key;
+    request.keep_alive = keep_alive;
     Ok((request, callback, opts_map))
 }
 

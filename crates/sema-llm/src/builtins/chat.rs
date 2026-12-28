@@ -136,12 +136,22 @@ pub(super) fn complete_with_prompt(
     let mut max_tokens = None;
     let mut temperature = None;
     let mut num_ctx = None;
+    let mut prompt_cache = crate::types::PromptCacheMode::Off;
+    let mut prompt_cache_key = None;
+    let mut keep_alive = None;
 
     if let Some(opts) = opts.and_then(|v| v.as_map_rc()) {
         model = opts.opt_str("model").unwrap_or_default();
         max_tokens = parse_opt_max_tokens(&opts)?.flatten();
         temperature = opts.opt_f64("temperature");
         num_ctx = parse_opt_positive_u32(&opts, "num-ctx")?.flatten();
+        if let Some(pc) = parse_opt_prompt_cache(&opts)?.flatten() {
+            prompt_cache = pc;
+        }
+        if prompt_cache.is_enabled() {
+            prompt_cache_key = opts.opt_str("conversation-id");
+        }
+        keep_alive = parse_opt_keep_alive(&opts)?.flatten();
     }
 
     let mut request = ChatRequest::new(model, messages);
@@ -149,6 +159,9 @@ pub(super) fn complete_with_prompt(
     request.temperature = temperature;
     request.timeout_ms = opt_timeout_ms(opts);
     request.num_ctx = num_ctx;
+    request.prompt_cache = prompt_cache;
+    request.prompt_cache_key = prompt_cache_key;
+    request.keep_alive = keep_alive;
 
     // Per-call observability tags/metadata (read inside do_complete's span).
     let _tele = install_call_telemetry(opts.and_then(|v| v.as_map_rc()).as_ref());
@@ -659,6 +672,8 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
         let mut system = None;
         let mut reasoning_effort = None;
         let mut num_ctx = None;
+        let mut prompt_cache = crate::types::PromptCacheMode::Off;
+        let mut keep_alive = None;
         let mut conv_scope = ConvScope::default();
 
         if let Some(opts_val) = args.get(1) {
@@ -670,6 +685,10 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
                 system = opts.opt_str("system");
                 reasoning_effort = opts.opt_name("reasoning-effort");
                 num_ctx = parse_opt_positive_u32(&opts, "num-ctx")?.flatten();
+                if let Some(pc) = parse_opt_prompt_cache(&opts)?.flatten() {
+                    prompt_cache = pc;
+                }
+                keep_alive = parse_opt_keep_alive(&opts)?.flatten();
             }
         }
 
@@ -688,6 +707,12 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
         request.reasoning_effort = reasoning_effort;
         request.timeout_ms = opt_timeout_ms(args.get(1));
         request.num_ctx = num_ctx;
+        request.prompt_cache = prompt_cache.clone();
+        request.prompt_cache_key = prompt_cache
+            .is_enabled()
+            .then(|| conv_scope.conversation.clone())
+            .flatten();
+        request.keep_alive = keep_alive;
 
         // In any runtime quantum, including root-main, the completion driver calls
         // Sema-defined providers structurally on the VM and suspends each native
@@ -747,6 +772,8 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
             let mut context_window = None;
             let mut compact_at = None;
             let mut keep_recent_tokens = crate::context::DEFAULT_KEEP_RECENT_TOKENS;
+            let mut prompt_cache_opt: Option<crate::types::PromptCacheMode> = None;
+            let mut keep_alive: Option<serde_json::Value> = None;
             let mut on_compact: Option<Value> = None;
 
             if let Some(opts_val) = args.get(1) {
@@ -773,6 +800,8 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
                     {
                         keep_recent_tokens = k;
                     }
+                    prompt_cache_opt = parse_opt_prompt_cache(&opts)?.flatten();
+                    keep_alive = parse_opt_keep_alive(&opts)?.flatten();
                     on_compact = opts.get(&Value::keyword("on-compact")).cloned();
                     // A per-tool-call callback (the workflow `agent` macro passes one to
                     // journal each genuine tool call as an `agent.tool_call` event).
@@ -801,6 +830,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
 
             if tools.is_empty() || tool_mode == "none" {
                 // Simple chat without tools
+                let prompt_cache = prompt_cache_opt.unwrap_or(crate::types::PromptCacheMode::Off);
                 let mut request = ChatRequest::new(model, messages);
                 request.max_tokens = max_tokens;
                 request.temperature = temperature;
@@ -808,6 +838,12 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
                 request.reasoning_effort = reasoning_effort;
                 request.timeout_ms = timeout_ms;
                 request.num_ctx = num_ctx;
+                request.prompt_cache = prompt_cache.clone();
+                request.prompt_cache_key = prompt_cache
+                    .is_enabled()
+                    .then(|| conv_scope.conversation.clone())
+                    .flatten();
+                request.keep_alive = keep_alive;
                 let _conv = conv_scope.open();
 
                 // Native provider work in root-main and spawned tasks suspends on
@@ -839,6 +875,9 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
                     compact_at,
                     keep_recent_tokens,
                     num_ctx,
+                    prompt_cache: prompt_cache_opt
+                        .unwrap_or(crate::types::PromptCacheMode::On { ttl: None }),
+                    keep_alive,
                 };
                 let outcome = run_tool_loop(
                     ctx,
@@ -1056,6 +1095,9 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
         let mut max_tokens: Option<u32> = None;
         let mut temperature: Option<f64> = None;
         let mut reasoning_effort: Option<String> = None;
+        let mut num_ctx: Option<u32> = None;
+        let mut prompt_cache = crate::types::PromptCacheMode::Off;
+        let mut keep_alive: Option<serde_json::Value> = None;
         let mut style = "paragraph".to_string();
 
         if let Some(opts) = args.get(1).and_then(|v| v.as_map_rc()) {
@@ -1064,6 +1106,11 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
             max_tokens = parse_opt_max_tokens(&opts)?.flatten();
             temperature = opts.opt_f64("temperature");
             reasoning_effort = opts.opt_name("reasoning-effort");
+            num_ctx = parse_opt_positive_u32(&opts, "num-ctx")?.flatten();
+            if let Some(pc) = parse_opt_prompt_cache(&opts)?.flatten() {
+                prompt_cache = pc;
+            }
+            keep_alive = parse_opt_keep_alive(&opts)?.flatten();
             if let Some(s) = opts.opt_str("style") {
                 style = s;
             }
@@ -1088,6 +1135,9 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
         request.temperature = temperature;
         request.reasoning_effort = reasoning_effort;
         request.timeout_ms = opt_timeout_ms(args.get(1));
+        request.num_ctx = num_ctx;
+        request.prompt_cache = prompt_cache;
+        request.keep_alive = keep_alive;
 
         // Runtime roots and spawned tasks suspend on an External wait; only a
         // host call uses the synchronous adapter.
@@ -1118,11 +1168,19 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
         let mut max_tokens: Option<u32> = None;
         let mut temperature: Option<f64> = None;
         let mut reasoning_effort: Option<String> = None;
+        let mut num_ctx: Option<u32> = None;
+        let mut prompt_cache = crate::types::PromptCacheMode::Off;
+        let mut keep_alive: Option<serde_json::Value> = None;
         if let Some(opts) = args.get(2).and_then(|v| v.as_map_rc()) {
             model = opts.opt_str("model").unwrap_or_default();
             max_tokens = parse_opt_max_tokens(&opts)?.flatten();
             temperature = opts.opt_f64("temperature");
             reasoning_effort = opts.opt_name("reasoning-effort");
+            num_ctx = parse_opt_positive_u32(&opts, "num-ctx")?.flatten();
+            if let Some(pc) = parse_opt_prompt_cache(&opts)?.flatten() {
+                prompt_cache = pc;
+            }
+            keep_alive = parse_opt_keep_alive(&opts)?.flatten();
         }
 
         let system =
@@ -1141,6 +1199,9 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
         request.temperature = temperature;
         request.reasoning_effort = reasoning_effort;
         request.timeout_ms = opt_timeout_ms(args.get(2));
+        request.num_ctx = num_ctx;
+        request.prompt_cache = prompt_cache;
+        request.keep_alive = keep_alive;
 
         // Parse the comparison JSON out of the reply. Shared by the sync and
         // async paths.

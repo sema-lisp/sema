@@ -840,6 +840,92 @@ impl OnMaxTokens {
     }
 }
 
+/// Canonical provider prompt-cache setting parsed from `:prompt-cache`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum PromptCacheMode {
+    /// Do not send explicit prompt-cache breakpoints or routing keys.
+    #[default]
+    Off,
+    /// Enable provider prompt caching with the provider's default TTL (`None`)
+    /// or an explicit TTL string (for example `"5m"` or `"1h"`).
+    On { ttl: Option<String> },
+}
+
+impl PromptCacheMode {
+    pub fn is_enabled(&self) -> bool {
+        matches!(self, Self::On { .. })
+    }
+
+    pub fn ttl(&self) -> Option<&str> {
+        match self {
+            Self::Off => None,
+            Self::On { ttl } => ttl.as_deref(),
+        }
+    }
+
+    pub fn from_value(v: &Value) -> Result<Option<Self>, SemaError> {
+        if v.is_nil() {
+            return Ok(None);
+        }
+        if let Some(b) = v.as_bool() {
+            return Ok(Some(if b { Self::On { ttl: None } } else { Self::Off }));
+        }
+        if let Some(map) = v.as_map_rc() {
+            if let Some(enabled) = map.get(&Value::keyword("enabled")) {
+                if enabled.as_bool() == Some(false) {
+                    return Ok(Some(Self::Off));
+                }
+            }
+            let ttl = match map.get(&Value::keyword("ttl")) {
+                None => None,
+                Some(tv) if tv.is_nil() => None,
+                Some(tv) => {
+                    let s = tv
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            SemaError::eval(":prompt-cache :ttl must be a non-empty string")
+                        })?;
+                    Some(s.to_string())
+                }
+            };
+            return Ok(Some(Self::On { ttl }));
+        }
+        let mode = v
+            .as_keyword()
+            .or_else(|| v.as_str().map(str::to_string))
+            .ok_or_else(|| SemaError::type_error("boolean, keyword, or map", v.type_name()))?;
+        match mode.as_str() {
+            "off" | "none" | "disabled" => Ok(Some(Self::Off)),
+            "auto" | "on" | "enabled" => Ok(Some(Self::On { ttl: None })),
+            other => Err(SemaError::eval(format!(
+                "invalid :prompt-cache value '{other}' (expected #t, #f, :auto, :none, or {{:ttl \"5m\"|\"1h\"}})"
+            ))),
+        }
+    }
+}
+
+/// Parse an Ollama `:keep-alive` option (duration string like `"30m"` or integer
+/// seconds like `1800` / `0` / `-1`). `nil` returns `Ok(None)`.
+pub fn parse_keep_alive_value(v: &Value) -> Result<Option<serde_json::Value>, SemaError> {
+    if v.is_nil() {
+        return Ok(None);
+    }
+    if let Some(s) = v.as_str() {
+        if s.trim().is_empty() {
+            return Err(SemaError::eval(":keep-alive string must not be empty"));
+        }
+        return Ok(Some(serde_json::Value::String(s.to_string())));
+    }
+    if let Some(n) = v.as_int() {
+        return Ok(Some(serde_json::json!(n)));
+    }
+    Err(SemaError::eval(
+        ":keep-alive must be a duration string or integer",
+    ))
+}
+
 /// An agent: system prompt + tools + config for autonomous loops.
 #[derive(Debug, Clone)]
 pub struct Agent {
@@ -869,6 +955,10 @@ pub struct Agent {
     pub keep_recent_tokens: Option<u32>,
     /// Ollama KV-cache context size (`options.num_ctx`).
     pub num_ctx: Option<u32>,
+    /// Provider prompt-caching policy. `None` uses `agent/run`'s default (enabled).
+    pub prompt_cache: Option<PromptCacheMode>,
+    /// Ollama model retention window (`keep_alive`).
+    pub keep_alive: Option<serde_json::Value>,
 }
 
 impl Agent {
@@ -1025,6 +1115,14 @@ impl Agent {
         let compact_at = parse_opt_u32("compact-at")?;
         let keep_recent_tokens = parse_opt_u32("keep-recent-tokens")?;
         let num_ctx = parse_opt_u32("num-ctx")?;
+        let prompt_cache = match opts.get(&Value::keyword("prompt-cache")) {
+            None => None,
+            Some(v) => PromptCacheMode::from_value(v)?,
+        };
+        let keep_alive = match opts.get(&Value::keyword("keep-alive")) {
+            None => None,
+            Some(v) => parse_keep_alive_value(v)?,
+        };
 
         Ok(Agent {
             name,
@@ -1044,6 +1142,8 @@ impl Agent {
             compact_at,
             keep_recent_tokens,
             num_ctx,
+            prompt_cache,
+            keep_alive,
         })
     }
 }

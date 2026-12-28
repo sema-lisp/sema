@@ -22,6 +22,8 @@ Define an LLM agent. The `name` must be a symbol. The second argument is an opti
 - `:compact-at` — explicit proactive compaction threshold in tokens
 - `:keep-recent-tokens` — recent history token budget preserved verbatim across compaction (default `20000`)
 - `:num-ctx` — Ollama KV-cache context size (`options.num_ctx`)
+- `:keep-alive` — Ollama model retention duration string (e.g. `"30m"`) or integer seconds
+- `:prompt-cache` — provider prompt-caching policy: `#t`/`:auto` (default on `agent/run`), `#f`/`:none`, or `{:ttl "1h"}`
 
 The agent value is bound to `name` in the current environment and is also returned by the form. You can inspect an agent with accessor functions: `agent/name`, `agent/system`, `agent/tools`, `agent/model`, `agent/max-turns`, and `agent/max-tokens`. Use `agent?` to check if a value is an agent.
 

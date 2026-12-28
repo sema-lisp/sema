@@ -119,6 +119,26 @@ pub(super) fn chat_request_to_value(request: &ChatRequest) -> Value {
     if let Some(num_ctx) = request.num_ctx {
         map.insert(Value::keyword("num-ctx"), Value::int(num_ctx as i64));
     }
+    match &request.prompt_cache {
+        crate::types::PromptCacheMode::Off => {}
+        crate::types::PromptCacheMode::On { ttl: None } => {
+            map.insert(Value::keyword("prompt-cache"), Value::bool(true));
+        }
+        crate::types::PromptCacheMode::On { ttl: Some(ttl) } => {
+            let mut pc = BTreeMap::new();
+            pc.insert(Value::keyword("ttl"), Value::string(ttl));
+            map.insert(Value::keyword("prompt-cache"), Value::map(pc));
+        }
+    }
+    if let Some(ref key) = request.prompt_cache_key {
+        map.insert(Value::keyword("prompt-cache-key"), Value::string(key));
+    }
+    if let Some(ref keep_alive) = request.keep_alive {
+        map.insert(
+            Value::keyword("keep-alive"),
+            sema_core::json_to_value(keep_alive),
+        );
+    }
 
     if !request.tools.is_empty() {
         let tools: Vec<Value> = request

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub use sema_core::PromptCacheMode;
+
 /// A content block in a chat message — either text or an image.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
@@ -265,6 +267,16 @@ pub struct ChatRequest {
     /// Context window size for providers that allocate KV cache per request (Ollama `options.num_ctx`).
     /// Ignored by providers with fixed server-side context windows.
     pub num_ctx: Option<u32>,
+    /// Provider prompt-caching policy. Multi-turn loops (agents, conversations,
+    /// tool-calling chat) default to `PromptCacheMode::On { ttl: None }`; single-shot
+    /// completions default to `PromptCacheMode::Off` unless opted in.
+    pub prompt_cache: PromptCacheMode,
+    /// Stable cache routing key for providers that support it (OpenAI/Mistral/Moonshot
+    /// `prompt_cache_key`, xAI `x-grok-conv-id`). Ignored when `prompt_cache` is `Off`.
+    pub prompt_cache_key: Option<String>,
+    /// Ollama model retention window (`keep_alive` top-level JSON field). Ignored by
+    /// providers that do not manage local model loading.
+    pub keep_alive: Option<serde_json::Value>,
 }
 
 impl ChatRequest {
@@ -281,6 +293,9 @@ impl ChatRequest {
             reasoning_effort: None,
             timeout_ms: None,
             num_ctx: None,
+            prompt_cache: PromptCacheMode::Off,
+            prompt_cache_key: None,
+            keep_alive: None,
         }
     }
 }

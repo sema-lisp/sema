@@ -112,7 +112,9 @@ Define an agent with a system prompt, tools, model, and turn limit.
    :context-window nil             ; explicit input window override (tokens)
    :compact-at nil                 ; explicit compaction threshold (tokens)
    :keep-recent-tokens 20000       ; recent history budget kept verbatim on compaction
-   :num-ctx nil})                  ; Ollama options.num_ctx override
+   :num-ctx nil                    ; Ollama options.num_ctx override
+   :keep-alive nil                 ; Ollama keep_alive (e.g. "30m" or 0)
+   :prompt-cache :auto})           ; :auto/#t (default), :none/#f, or {:ttl "1h"}
 ```
 
 ### `agent/run`
@@ -138,6 +140,8 @@ An optional third argument takes per-run options. **Passing an options map chang
      :compact-at nil               ; explicit compaction threshold (tokens)
      :keep-recent-tokens 20000     ; recent tokens kept verbatim during compaction
      :num-ctx nil                  ; Ollama options.num_ctx override
+     :keep-alive nil               ; Ollama keep_alive override
+     :prompt-cache :auto           ; :auto/#t (default), :none/#f, or {:ttl "1h"}
      :on-compact observe-compact   ; observe each compaction event — see below
      :messages prior-history       ; seed the loop with prior conversation
      :memory mem                   ; persistent thread — see Agent Memory
@@ -216,7 +220,9 @@ cancelled run writes its turns back to the thread too (see Agent Memory).
 
 When `:compaction` is enabled (the default), the loop tracks input context usage using the provider's last measured prompt tokens plus an estimate for messages added since that call. Before the estimated input exceeds the compaction threshold (or if the provider returns a context-overflow error or silent overflow), the loop summarizes older messages into a structured checkpoint while keeping recent turns intact and never splitting a tool call from its tool results. It tries the live conversation prefix first, then falls back to progressive transcript shrinking if the compaction request itself overflows. Reactive overflow recovery retries up to 2 times before returning an error.
 
-Pass `:on-compact` to observe each compaction event. The callback receives a map with `:reason` (`:threshold`, `:overflow`, or `:silent-overflow`), `:tokens-before`, `:tokens-after`, `:messages-dropped`, `:messages-kept`, and `:used-fallback` (boolean). Its return value and errors are ignored.
+Pass `:on-compact` to observe each compaction event. The callback receives a map with `:reason` (`:proactive` or `:overflow`), `:messages-before`, `:messages-after`, `:tokens-before`, `:tokens-after`, `:strategy` (`:live-prefix` or `:flat-text`), and `:summary`. Its return value and errors are ignored.
+
+**Provider prompt caching.** Multi-turn `agent/run` loops enable provider prompt caching by default (Anthropic `cache_control` breakpoints on the last tool, system prompt, and rolling message tail; `prompt_cache_key` on official OpenAI, Mistral, and Moonshot; `x-grok-conv-id` on xAI). Live-prefix compaction reuses the warm cache, while flat-text fallback disables cache writes for its one-off summary. Override per agent or per run with `:prompt-cache #f` (`:none`) or `:prompt-cache {:ttl "1h"}`. See [Caching](./caching#provider-prompt-caching) for full details.
 
 **Error recovery.** A tool that throws, isn't found, or is called with arguments
 that don't match its declared schema does **not** abort the run — the error is

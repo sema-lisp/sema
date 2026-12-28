@@ -135,7 +135,7 @@ fn max_tokens_abort_error(max_tokens: Option<u32>) -> String {
 }
 
 /// Per-run context management settings resolved with precedence `run opts > agent > defaults`.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub(super) struct AgentContextConfig {
     pub(super) tool_result_bounds: crate::context::ToolResultBounds,
     pub(super) compaction_enabled: bool,
@@ -143,6 +143,8 @@ pub(super) struct AgentContextConfig {
     pub(super) compact_at: Option<u32>,
     pub(super) keep_recent_tokens: u32,
     pub(super) num_ctx: Option<u32>,
+    pub(super) prompt_cache: crate::types::PromptCacheMode,
+    pub(super) keep_alive: Option<serde_json::Value>,
 }
 
 impl Default for AgentContextConfig {
@@ -154,6 +156,8 @@ impl Default for AgentContextConfig {
             compact_at: None,
             keep_recent_tokens: crate::context::DEFAULT_KEEP_RECENT_TOKENS,
             num_ctx: None,
+            prompt_cache: crate::types::PromptCacheMode::On { ttl: None },
+            keep_alive: None,
         }
     }
 }
@@ -307,6 +311,11 @@ fn resolve_agent_run_overrides(
                 .keep_recent_tokens
                 .unwrap_or(crate::context::DEFAULT_KEEP_RECENT_TOKENS),
             num_ctx: agent.num_ctx,
+            prompt_cache: agent
+                .prompt_cache
+                .clone()
+                .unwrap_or(crate::types::PromptCacheMode::On { ttl: None }),
+            keep_alive: agent.keep_alive.clone(),
         },
     };
     if let Some(o) = opts {
@@ -367,6 +376,13 @@ fn resolve_agent_run_overrides(
         }
         if let Some(nc) = parse_opt_positive_u32(o, "num-ctx")? {
             resolved.context_cfg.num_ctx = nc;
+        }
+        if let Some(pc) = parse_opt_prompt_cache(o)? {
+            resolved.context_cfg.prompt_cache =
+                pc.unwrap_or(crate::types::PromptCacheMode::On { ttl: None });
+        }
+        if let Some(ka) = parse_opt_keep_alive(o)? {
+            resolved.context_cfg.keep_alive = ka;
         }
     }
     Ok(resolved)
@@ -856,6 +872,13 @@ pub(super) fn chat_begin(args: &[Value]) -> Result<Value, SemaError> {
         if let Some(nc) = parse_opt_positive_u32(o, "num-ctx")? {
             context_cfg.num_ctx = nc;
         }
+        if let Some(pc) = parse_opt_prompt_cache(o)? {
+            context_cfg.prompt_cache =
+                pc.unwrap_or(crate::types::PromptCacheMode::On { ttl: None });
+        }
+        if let Some(ka) = parse_opt_keep_alive(o)? {
+            context_cfg.keep_alive = ka;
+        }
         on_compact = o.get(&Value::keyword("on-compact")).cloned();
         on_tool_call = o.get(&Value::keyword("on-tool-call")).cloned();
         if let Some(t) = o.get(&Value::keyword("tools")).and_then(|v| v.as_seq()) {
@@ -1180,6 +1203,13 @@ pub(super) fn agent_step(ctx: &EvalContext, token: u64) -> sema_core::runtime::N
         request.reasoning_effort = st.reasoning_effort.clone();
         request.timeout_ms = st.timeout_ms;
         request.num_ctx = st.context_cfg.num_ctx;
+        request.prompt_cache = st.context_cfg.prompt_cache.clone();
+        request.prompt_cache_key = st
+            .context_cfg
+            .prompt_cache
+            .is_enabled()
+            .then(|| st.output_conv_id.clone());
+        request.keep_alive = st.context_cfg.keep_alive.clone();
         request.tools = st.tool_schemas.clone();
         st.last_sent_msg_count = st.messages.len();
         Ok::<_, SemaError>(StepPrep::Run(Box::new(request), st.on_text.clone()))
@@ -1482,6 +1512,12 @@ pub(super) fn agent_compact_step(
                 pending.cut.is_split_turn,
                 st.timeout_ms,
                 st.context_cfg.num_ctx,
+                st.context_cfg.prompt_cache.clone(),
+                st.context_cfg
+                    .prompt_cache
+                    .is_enabled()
+                    .then(|| st.output_conv_id.clone()),
+                st.context_cfg.keep_alive.clone(),
             );
             Ok::<_, SemaError>((req, "live-prefix"))
         } else {
@@ -1493,6 +1529,7 @@ pub(super) fn agent_compact_step(
                 input_window,
                 st.timeout_ms,
                 st.context_cfg.num_ctx,
+                st.context_cfg.keep_alive.clone(),
             );
             Ok::<_, SemaError>((req, "flat-text"))
         }
@@ -2191,7 +2228,8 @@ fn compact_messages_sync(
     tool_schemas: &[ToolSchema],
     input_window: Option<u32>,
     timeout_ms: Option<u64>,
-    num_ctx: Option<u32>,
+    context_cfg: &AgentContextConfig,
+    conv_id: &str,
     on_compact: Option<&Value>,
 ) -> Result<(), SemaError> {
     let prefix = &messages[..cut.cut_index];
@@ -2205,7 +2243,13 @@ fn compact_messages_sync(
             prefix,
             cut.is_split_turn,
             timeout_ms,
-            num_ctx,
+            context_cfg.num_ctx,
+            context_cfg.prompt_cache.clone(),
+            context_cfg
+                .prompt_cache
+                .is_enabled()
+                .then(|| conv_id.to_string()),
+            context_cfg.keep_alive.clone(),
         );
         match do_complete(live_req).and_then(|c| c.charge()) {
             Ok(resp) => (resp.content, "live-prefix"),
@@ -2216,7 +2260,8 @@ fn compact_messages_sync(
                     cut.is_split_turn,
                     input_window,
                     timeout_ms,
-                    num_ctx,
+                    context_cfg.num_ctx,
+                    context_cfg.keep_alive.clone(),
                 )?,
                 "flat-text",
             ),
@@ -2230,7 +2275,8 @@ fn compact_messages_sync(
                 cut.is_split_turn,
                 input_window,
                 timeout_ms,
-                num_ctx,
+                context_cfg.num_ctx,
+                context_cfg.keep_alive.clone(),
             )?,
             "flat-text",
         )
@@ -2261,6 +2307,7 @@ fn compact_flat_sync(
     input_window: Option<u32>,
     timeout_ms: Option<u64>,
     num_ctx: Option<u32>,
+    keep_alive: Option<serde_json::Value>,
 ) -> Result<String, SemaError> {
     let mut last_err = None;
     for attempt in 0..crate::context::SHRINK_RATIOS.len() {
@@ -2272,6 +2319,7 @@ fn compact_flat_sync(
             input_window,
             timeout_ms,
             num_ctx,
+            keep_alive.clone(),
         );
         match do_complete(req).and_then(|c| c.charge()) {
             Ok(resp) => return Ok(resp.content),
@@ -2379,7 +2427,8 @@ pub(super) fn run_tool_loop(
                             tool_schemas,
                             input_window,
                             timeout_ms,
-                            context_cfg.num_ctx,
+                            &context_cfg,
+                            &conv,
                             on_compact,
                         )?;
                         compactions += 1;
@@ -2397,6 +2446,9 @@ pub(super) fn run_tool_loop(
         request.reasoning_effort = reasoning_effort.clone();
         request.timeout_ms = timeout_ms;
         request.num_ctx = context_cfg.num_ctx;
+        request.prompt_cache = context_cfg.prompt_cache.clone();
+        request.prompt_cache_key = context_cfg.prompt_cache.is_enabled().then(|| conv.clone());
+        request.keep_alive = context_cfg.keep_alive.clone();
         request.tools = tool_schemas.to_vec();
         let sent_msg_count = messages.len();
 
@@ -2432,7 +2484,8 @@ pub(super) fn run_tool_loop(
                             tool_schemas,
                             input_window,
                             timeout_ms,
-                            context_cfg.num_ctx,
+                            &context_cfg,
+                            &conv,
                             on_compact,
                         )?;
                         compactions += 1;
@@ -2471,7 +2524,8 @@ pub(super) fn run_tool_loop(
                     tool_schemas,
                     input_window,
                     timeout_ms,
-                    context_cfg.num_ctx,
+                    &context_cfg,
+                    &conv,
                     on_compact,
                 )?;
                 compactions += 1;

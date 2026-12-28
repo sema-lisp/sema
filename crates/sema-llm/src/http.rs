@@ -2,8 +2,11 @@ use std::time::Duration;
 
 use crate::types::LlmError;
 
-/// Default HTTP request timeout for LLM providers (2 minutes).
+/// Default HTTP idle read timeout for LLM providers (2 minutes).
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Default TCP/TLS connect timeout for LLM providers (30 seconds).
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Install rustls's ring `CryptoProvider` once per process. reqwest is built with
 /// `rustls-no-provider` (the default `rustls` feature pins aws-lc-rs, whose C build
@@ -68,12 +71,20 @@ pub fn proxy_env_client_builder() -> reqwest::ClientBuilder {
     builder
 }
 
-/// Create a new HTTP client with the given optional timeout.
-/// Falls back to [`DEFAULT_TIMEOUT`] if `None`.
+/// Create a new HTTP client with the given optional total-request timeout.
+/// When `timeout` is `None`, configures a connect timeout ([`DEFAULT_CONNECT_TIMEOUT`])
+/// and an idle read timeout ([`DEFAULT_TIMEOUT`]) rather than a total-request deadline,
+/// so healthy long-running SSE/NDJSON streams can run past 2 minutes while stalled
+/// sockets still time out.
 pub fn create_client(timeout: Option<Duration>) -> Result<reqwest::Client, LlmError> {
-    let mut builder = proxy_env_client_builder();
-    if let Some(t) = timeout.or(Some(DEFAULT_TIMEOUT)) {
-        builder = builder.timeout(t);
+    let mut builder = proxy_env_client_builder().connect_timeout(DEFAULT_CONNECT_TIMEOUT);
+    match timeout {
+        Some(t) => {
+            builder = builder.timeout(t);
+        }
+        None => {
+            builder = builder.read_timeout(DEFAULT_TIMEOUT);
+        }
     }
     builder
         .build()
@@ -143,5 +154,16 @@ pub fn retry_after_ms(headers: &reqwest::header::HeaderMap) -> u64 {
         // A non-positive or absurd value is not actionable; use the fallback.
         Some(s) if s > 0.0 => ((s * 1000.0) as u64).clamp(1, MAX_MS),
         _ => FALLBACK_MS,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn create_client_builds_for_idle_read_and_explicit_timeout() {
+        assert!(create_client(None).is_ok());
+        assert!(create_client(Some(Duration::from_secs(5))).is_ok());
     }
 }

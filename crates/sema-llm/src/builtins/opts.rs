@@ -200,6 +200,28 @@ pub(super) fn parse_opt_compaction(
     }
 }
 
+/// Read an optional `:prompt-cache` setting (`None` = absent, `Some(None)` = nil,
+/// `Some(Some(mode))` = explicit policy).
+pub(super) fn parse_opt_prompt_cache(
+    opts: &BTreeMap<Value, Value>,
+) -> Result<Option<Option<sema_core::PromptCacheMode>>, SemaError> {
+    let Some(v) = opts.get(&Value::keyword("prompt-cache")) else {
+        return Ok(None);
+    };
+    Ok(Some(sema_core::PromptCacheMode::from_value(v)?))
+}
+
+/// Read an optional Ollama `:keep-alive` value (`None` = absent, `Some(None)` = nil,
+/// `Some(Some(val))` = duration string or integer seconds).
+pub(super) fn parse_opt_keep_alive(
+    opts: &BTreeMap<Value, Value>,
+) -> Result<Option<Option<serde_json::Value>>, SemaError> {
+    let Some(v) = opts.get(&Value::keyword("keep-alive")) else {
+        return Ok(None);
+    };
+    Ok(Some(sema_core::parse_keep_alive_value(v)?))
+}
+
 /// Read an optional list-of-strings option for observability tags: `:tags ["a" "b"]`,
 /// or a lone string `:tags "a"`. Non-string elements are skipped.
 pub(super) fn get_opt_string_list(opts: &BTreeMap<Value, Value>, key: &str) -> Vec<String> {

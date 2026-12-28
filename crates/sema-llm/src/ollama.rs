@@ -433,6 +433,9 @@ fn chat_body(request: &ChatRequest, model: &str, stream: bool) -> serde_json::Va
         // "none" turns thinking off, anything else turns it on.
         body["think"] = serde_json::json!(effort != "none");
     }
+    if let Some(ref keep_alive) = request.keep_alive {
+        body["keep_alive"] = keep_alive.clone();
+    }
     body
 }
 
@@ -502,6 +505,28 @@ mod tests {
         assert_eq!(
             body.pointer("/options/num_ctx").and_then(|v| v.as_u64()),
             Some(65_536)
+        );
+    }
+
+    #[test]
+    fn keep_alive_serializes_at_top_level() {
+        let mut req = ChatRequest::new("gemma4".into(), vec![ChatMessage::new("user", "hi")]);
+        assert!(chat_body(&req, "gemma4", false).get("keep_alive").is_none());
+
+        req.keep_alive = Some(serde_json::json!("30m"));
+        assert_eq!(
+            chat_body(&req, "gemma4", false)
+                .get("keep_alive")
+                .and_then(|v| v.as_str()),
+            Some("30m")
+        );
+
+        req.keep_alive = Some(serde_json::json!(0));
+        assert_eq!(
+            chat_body(&req, "gemma4", false)
+                .get("keep_alive")
+                .and_then(|v| v.as_i64()),
+            Some(0)
         );
     }
 }

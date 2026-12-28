@@ -514,7 +514,10 @@ pub const PRELUDE: &str = r#"
                       (:response (agent/run st-agent# st-prompt#
                                    (st-pick# {:on-tool-call st-on-tool#}
                                      '(:max-tokens :temperature :reasoning-effort :timeout
-                                       :on-max-tokens :max-turns))))
+                                       :on-max-tokens :max-turns :max-tool-result-bytes
+                                       :max-tool-result-lines :compaction :context-window
+                                       :compact-at :keep-recent-tokens :num-ctx :on-compact
+                                       :prompt-cache :keep-alive))))
                       st-schema#))
                    ;; :tools branch — real run_tool_loop, one agent.tool_call per call.
                    ((not (nil? st-tools#))
@@ -522,7 +525,9 @@ pub const PRELUDE: &str = r#"
                       (llm/chat (prompt (user st-prompt#))
                         (st-pick# {:tools st-tools# :on-tool-call st-on-tool#}
                           '(:model :max-tokens :temperature :reasoning-effort :timeout
-                            :max-tool-rounds)))
+                            :max-tool-rounds :max-tool-result-bytes :max-tool-result-lines
+                            :compaction :context-window :compact-at :keep-recent-tokens
+                            :num-ctx :on-compact :prompt-cache :keep-alive)))
                       st-schema#))
                    ;; :schema branch — typed extract, with :sema-form sentinel.
                    ;; :sema-form → parse the LLM's completion text as Sema source,
@@ -530,7 +535,8 @@ pub const PRELUDE: &str = r#"
                    ;; schema values go through the generic llm/extract path.
                    ((not (nil? st-schema#))
                     (let ((st-call-opts# (st-pick# {} '(:model :max-tokens :temperature
-                                                        :reasoning-effort :timeout))))
+                                                        :reasoning-effort :timeout :num-ctx
+                                                        :prompt-cache :keep-alive))))
                       (if (= st-schema# :sema-form)
                         (read-many (if (empty? st-call-opts#)
                                        (llm/complete st-prompt#)
@@ -541,7 +547,8 @@ pub const PRELUDE: &str = r#"
                    ;; plain — text completion.
                    (else
                     (let ((st-call-opts# (st-pick# {} '(:model :max-tokens :temperature
-                                                        :reasoning-effort :timeout))))
+                                                        :reasoning-effort :timeout :num-ctx
+                                                        :prompt-cache :keep-alive))))
                       (if (empty? st-call-opts#)
                           (llm/complete st-prompt#)
                           (llm/complete st-prompt# st-call-opts#)))))))))))))

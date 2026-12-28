@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::provider::LlmProvider;
-use crate::types::{ChatRequest, ChatResponse, LlmError, MessageContent, ToolCall, Usage};
+use crate::types::{
+    ChatRequest, ChatResponse, LlmError, MessageContent, PromptCacheMode, ToolCall, Usage,
+};
 
 fn is_valid_anthropic_tool_name(name: &str) -> bool {
     !name.is_empty()
@@ -225,15 +227,76 @@ impl AnthropicProvider {
                 .map(|m| m.content.to_text())
         });
 
-        let tools: Vec<AnthropicTool> = request
+        let mut tools: Vec<AnthropicTool> = request
             .tools
             .iter()
             .map(|t| AnthropicTool {
                 name: name_map.to_wire(&t.name),
                 description: t.description.clone(),
                 input_schema: t.parameters.clone(),
+                cache_control: None,
             })
             .collect();
+
+        // Apply Anthropic prompt-cache breakpoints (max 4, ordered tools -> system -> messages)
+        // when prompt caching is enabled on this request.
+        let system: Option<serde_json::Value> = match &request.prompt_cache {
+            PromptCacheMode::Off => system.map(serde_json::Value::String),
+            PromptCacheMode::On { ttl } => {
+                let cc = CacheControl {
+                    kind: "ephemeral",
+                    ttl: ttl.clone(),
+                };
+                let cc_json = serde_json::to_value(&cc)
+                    .unwrap_or_else(|_| serde_json::json!({ "type": "ephemeral" }));
+                let mut remaining_breakpoints = 4usize;
+
+                if let Some(last_tool) = tools.last_mut() {
+                    last_tool.cache_control = Some(cc);
+                    remaining_breakpoints = remaining_breakpoints.saturating_sub(1);
+                }
+
+                let system_val = system.map(|sys| {
+                    if !sys.is_empty() && remaining_breakpoints > 0 {
+                        remaining_breakpoints = remaining_breakpoints.saturating_sub(1);
+                        serde_json::json!([{
+                            "type": "text",
+                            "text": sys,
+                            "cache_control": cc_json.clone(),
+                        }])
+                    } else {
+                        serde_json::Value::String(sys)
+                    }
+                });
+
+                // Mark the final message with a non-empty block, and (if budget remains)
+                // the preceding user turn so multi-turn agent loops keep an exact rolling
+                // cache boundary even across large parallel tool batches.
+                let mut last_marked_idx = None;
+                if remaining_breakpoints > 0 {
+                    for idx in (0..messages.len()).rev() {
+                        if attach_cache_control_to_message(&mut messages[idx], &cc_json) {
+                            last_marked_idx = Some(idx);
+                            remaining_breakpoints = remaining_breakpoints.saturating_sub(1);
+                            break;
+                        }
+                    }
+                }
+                if remaining_breakpoints > 0 {
+                    if let Some(end) = last_marked_idx {
+                        for idx in (0..end).rev() {
+                            if messages[idx].role == "user"
+                                && attach_cache_control_to_message(&mut messages[idx], &cc_json)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                system_val
+            }
+        };
 
         // Canonical reasoning_effort → Anthropic extended thinking. When enabled,
         // Anthropic requires max_tokens > budget_tokens and temperature unset
@@ -545,7 +608,7 @@ struct AnthropicRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    system: Option<String>,
+    system: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<AnthropicTool>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -554,6 +617,14 @@ struct AnthropicRequest {
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     thinking: Option<ThinkingConfig>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CacheControl {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ttl: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -586,6 +657,45 @@ struct AnthropicTool {
     name: String,
     description: String,
     input_schema: serde_json::Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cache_control: Option<CacheControl>,
+}
+
+/// Attach `cache_control` to the last non-empty content block of `msg`.
+/// Returns `false` if `msg` has only empty text content (Anthropic rejects
+/// `cache_control` on empty text blocks with HTTP 400).
+fn attach_cache_control_to_message(msg: &mut AnthropicMessage, cc: &serde_json::Value) -> bool {
+    match &mut msg.content {
+        serde_json::Value::String(s) => {
+            if s.is_empty() {
+                return false;
+            }
+            let text = std::mem::take(s);
+            msg.content = serde_json::json!([{
+                "type": "text",
+                "text": text,
+                "cache_control": cc.clone(),
+            }]);
+            true
+        }
+        serde_json::Value::Array(blocks) => {
+            for block in blocks.iter_mut().rev() {
+                if let Some(obj) = block.as_object_mut() {
+                    let is_empty_text = obj.get("type").and_then(|t| t.as_str()) == Some("text")
+                        && obj
+                            .get("text")
+                            .and_then(|t| t.as_str())
+                            .is_some_and(str::is_empty);
+                    if !is_empty_text {
+                        obj.insert("cache_control".to_string(), cc.clone());
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
 }
 
 #[derive(Deserialize)]
@@ -925,5 +1035,121 @@ mod tests {
         let (stream_body, _) = p.build_request_body_with_names(&req, true);
         assert_eq!(stream_body.max_tokens, 64_000);
         assert_eq!(stream_body.thinking.as_ref().unwrap().budget_tokens, 12_000);
+    }
+
+    #[test]
+    fn prompt_cache_off_emits_no_cache_control() {
+        let p = AnthropicProvider::new("k".into(), Some("claude-sonnet-4-6".into())).unwrap();
+        let mut req = ChatRequest::new(
+            "claude-sonnet-4-6".into(),
+            vec![ChatMessage::new("user", "hello")],
+        );
+        req.system = Some("You are helpful.".into());
+        req.tools = vec![crate::types::ToolSchema {
+            name: "read".into(),
+            description: "read file".into(),
+            parameters: serde_json::json!({"type": "object"}),
+        }];
+        let json = serde_json::to_value(p.build_request_body(&req)).unwrap();
+        assert_eq!(json["system"].as_str(), Some("You are helpful."));
+        assert!(json["tools"][0].get("cache_control").is_none());
+        assert_eq!(json["messages"][0]["content"].as_str(), Some("hello"));
+    }
+
+    #[test]
+    fn prompt_cache_on_marks_tools_system_and_rolling_message_breakpoints() {
+        let p = AnthropicProvider::new("k".into(), Some("claude-sonnet-4-6".into())).unwrap();
+        let mut req = ChatRequest::new(
+            "claude-sonnet-4-6".into(),
+            vec![
+                ChatMessage::new("user", "turn 1"),
+                ChatMessage::assistant_with_tool_calls(
+                    "",
+                    vec![ToolCall {
+                        id: "tc_1".into(),
+                        name: "read".into(),
+                        arguments: serde_json::json!({}),
+                        thought_signature: None,
+                        arguments_truncated: false,
+                    }],
+                ),
+                ChatMessage::tool_result("tc_1", "read", "file body"),
+                ChatMessage::assistant_with_tool_calls(
+                    "",
+                    vec![ToolCall {
+                        id: "tc_2".into(),
+                        name: "write".into(),
+                        arguments: serde_json::json!({}),
+                        thought_signature: None,
+                        arguments_truncated: false,
+                    }],
+                ),
+                ChatMessage::tool_result("tc_2", "write", "written"),
+            ],
+        );
+        req.system = Some("Long system instructions.".into());
+        req.tools = vec![
+            crate::types::ToolSchema {
+                name: "read".into(),
+                description: "read".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+            crate::types::ToolSchema {
+                name: "write".into(),
+                description: "write".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+        ];
+        req.prompt_cache = PromptCacheMode::On {
+            ttl: Some("1h".into()),
+        };
+
+        let json = serde_json::to_value(p.build_request_body(&req)).unwrap();
+        let expected_cc = serde_json::json!({"type": "ephemeral", "ttl": "1h"});
+
+        // Tool breakpoint on the last tool only.
+        assert!(json["tools"][0].get("cache_control").is_none());
+        assert_eq!(json["tools"][1]["cache_control"], expected_cc);
+
+        // System serialized as content block array with cache_control.
+        assert_eq!(json["system"][0]["type"], "text");
+        assert_eq!(json["system"][0]["text"], "Long system instructions.");
+        assert_eq!(json["system"][0]["cache_control"], expected_cc);
+
+        // Rolling message breakpoints: tail tool_result (index 4) and previous user turn (index 2).
+        assert_eq!(
+            json["messages"][4]["content"][0]["cache_control"],
+            expected_cc
+        );
+        assert_eq!(
+            json["messages"][2]["content"][0]["cache_control"],
+            expected_cc
+        );
+        // Earliest turn (index 0) is NOT marked so total stays within Anthropic's 4-breakpoint cap.
+        assert_eq!(json["messages"][0]["content"].as_str(), Some("turn 1"));
+    }
+
+    #[test]
+    fn prompt_cache_skips_empty_text_blocks() {
+        let p = AnthropicProvider::new("k".into(), Some("claude-sonnet-4-6".into())).unwrap();
+        let mut req = ChatRequest::new(
+            "claude-sonnet-4-6".into(),
+            vec![
+                ChatMessage::new("user", "non-empty"),
+                ChatMessage::new("assistant", ""),
+            ],
+        );
+        req.system = Some(String::new());
+        req.prompt_cache = PromptCacheMode::On { ttl: None };
+
+        let json = serde_json::to_value(p.build_request_body(&req)).unwrap();
+        // Empty system prompt is not wrapped with cache_control.
+        assert_eq!(json["system"].as_str(), Some(""));
+        // Empty trailing assistant message is skipped; breakpoint lands on the user message.
+        assert_eq!(json["messages"][1]["content"].as_str(), Some(""));
+        assert_eq!(
+            json["messages"][0]["content"][0]["cache_control"],
+            serde_json::json!({"type": "ephemeral"})
+        );
     }
 }

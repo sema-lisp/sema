@@ -3,10 +3,10 @@ import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineConfig, type HeadConfig } from 'vitepress'
 // Vendored copy of the canonical grammar in sema-lisp/vscode-sema (syntaxes/sema.tmLanguage.json)
-import semaLang from './sema.tmLanguage.json'
+import semaLang from './sema.tmLanguage.json' with { type: 'json' }
 // Brand syntax theme — matches the hand-coded snippets + playground palette
 // (gold keywords, green strings, orange numbers, cyan :keywords, dim parens).
-import semaCodeTheme from './sema-code-theme.json'
+import semaCodeTheme from './sema-code-theme.json' with { type: 'json' }
 import { SITE, OG_WIDTH, OG_HEIGHT, OG_EXT, ogSlug, categoryFor } from './og.shared.mjs'
 // Auto-generates /llms.txt (index) and /llms-full.txt (all docs) at build time,
 // so they never go stale. Replaces the old hand-maintained public/llms*.txt.

@@ -30,11 +30,11 @@
     "test:ui": "npx playwright test --ui"
   },
   "dependencies": {
-    "@sema-lang/ui": "^0.2.0"
+    "@sema-lang/ui": "^0.3.0"
   },
   "devDependencies": {
-    "@playwright/test": "^1.60.0",
-    "@types/node": "^26.1.1",
-    "esbuild": "^0.28.0"
+    "@playwright/test": "^1.66.1",
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.28.2"
   }
 }

@@ -10,14 +10,14 @@
     "og:check": "node scripts/check-og-determinism.mjs"
   },
   "devDependencies": {
-    "playwright": "1.60.0",
-    "vitepress": "2.0.0-alpha.17",
-    "vitepress-plugin-llms": "^1.13.2"
+    "playwright": "1.66.1",
+    "vitepress": "2.0.0-alpha.21",
+    "vitepress-plugin-llms": "^1.16.0"
   },
   "overrides": {
-    "esbuild": "^0.28.1"
+    "esbuild": "^0.28.2"
   },
   "dependencies": {
-    "@sema-lang/ui": "^0.2.0"
+    "@sema-lang/ui": "^0.3.0"
   }
 }

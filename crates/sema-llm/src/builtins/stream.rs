@@ -168,6 +168,7 @@ pub(super) fn parse_stream_args(args: &[Value]) -> Result<StreamArgs, SemaError>
     let mut system = None;
     let mut reasoning_effort = None;
     let mut timeout_ms = None;
+    let mut num_ctx = None;
     if let Some(ref opts) = opts_map {
         model = opts.opt_str("model").unwrap_or_default();
         max_tokens = parse_opt_max_tokens(opts)?.flatten();
@@ -175,6 +176,7 @@ pub(super) fn parse_stream_args(args: &[Value]) -> Result<StreamArgs, SemaError>
         system = opts.opt_str("system");
         reasoning_effort = opts.opt_name("reasoning-effort");
         timeout_ms = parse_opt_timeout_ms(opts)?.flatten();
+        num_ctx = parse_opt_positive_u32(opts, "num-ctx")?.flatten();
     }
 
     let mut request = ChatRequest::new(model, messages);
@@ -183,6 +185,7 @@ pub(super) fn parse_stream_args(args: &[Value]) -> Result<StreamArgs, SemaError>
     request.system = system;
     request.reasoning_effort = reasoning_effort;
     request.timeout_ms = timeout_ms;
+    request.num_ctx = num_ctx;
     Ok((request, callback, opts_map))
 }
 

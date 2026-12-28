@@ -1976,3 +1976,377 @@ fn cassette_replays_legacy_4096_entries_when_max_tokens_is_omitted() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ── PR 2: Long-context tool-result bounding, hybrid tracking, compaction ─────
+
+#[test]
+fn agent_run_bounds_large_tool_result_inline_and_honors_nil_unlimited() {
+    // 1. Default bounds truncate a 3,000-line / ~80 KiB tool result keeping head+tail.
+    let fake_default = FakeProvider::builder("fake")
+        .model("fake-model")
+        .tool_call("c1", "big-output", serde_json::json!({}))
+        .reply("saw bounded output")
+        .build();
+    let src_default = r#"
+        (deftool big-output "Emit big log" {}
+          (lambda ()
+            (let ((mid (string/repeat "0123456789abcdef0123456789abcdef\n" 2500)))
+              (str "HEADER_START\n" mid "FOOTER_END"))))
+        (defagent bot {:model "fake-model" :tools [big-output] :max-turns 3})
+        (agent/run bot "inspect" {:compaction #f})
+    "#;
+    let (res, rec) = eval_with_fake(src_default, fake_default);
+    assert_eq!(
+        res.expect("default bounded run succeeds")
+            .as_map_rc()
+            .unwrap()
+            .get(&sema_core::Value::keyword("response"))
+            .and_then(|v| v.as_str()),
+        Some("saw bounded output")
+    );
+    let reqs = rec.requests();
+    assert_eq!(reqs.len(), 2);
+    let tool_msg = reqs[1]
+        .messages
+        .iter()
+        .find(|m| m.role == "tool")
+        .expect("tool result in round 2");
+    let tool_text = tool_msg.content.to_text();
+    assert!(tool_text.starts_with("HEADER_START\n"));
+    assert!(tool_text.ends_with("FOOTER_END"));
+    assert!(tool_text.contains("[... truncated "));
+    assert!(
+        tool_text.len() < 55_000,
+        "expected inline bounding under ~50 KiB, got {} bytes",
+        tool_text.len()
+    );
+
+    // 2. Explicit nil bounds disable truncation completely.
+    let fake_unbounded = FakeProvider::builder("fake")
+        .model("fake-model")
+        .tool_call("c1", "big-output", serde_json::json!({}))
+        .reply("saw full output")
+        .build();
+    let src_unbounded = r#"
+        (deftool big-output "Emit big log" {}
+          (lambda ()
+            (let ((mid (string/repeat "0123456789abcdef0123456789abcdef\n" 2500)))
+              (str "HEADER_START\n" mid "FOOTER_END"))))
+        (defagent bot {:model "fake-model"
+                       :tools [big-output]
+                       :max-tool-result-bytes nil
+                       :max-tool-result-lines nil})
+        (agent/run bot "inspect" {:compaction #f})
+    "#;
+    let (res2, rec2) = eval_with_fake(src_unbounded, fake_unbounded);
+    res2.expect("unbounded run succeeds");
+    let tool_text2 = rec2.requests()[1]
+        .messages
+        .iter()
+        .find(|m| m.role == "tool")
+        .unwrap()
+        .content
+        .to_text();
+    assert!(!tool_text2.contains("[... truncated "));
+    assert!(tool_text2.len() > 80_000);
+}
+
+#[test]
+fn agent_run_proactive_compaction_reuses_live_prefix_and_preserves_correlation() {
+    let run_case = |cooperative: bool| {
+        let fake = FakeProvider::builder("fake")
+            .model("fake-model")
+            // Round 1: tool call 1 (usage reports 150 input tokens)
+            .tool_call("c1", "step-tool", serde_json::json!({"n": 1}))
+            // Round 2: tool call 2 (usage reports 900 input tokens -> exceeds compact-at 600!)
+            .tool_call("c2", "step-tool", serde_json::json!({"n": 2}))
+            // Compaction call (live-prefix): returns structured checkpoint
+            .reply("## Objective\nFinish steps\n## Work State\n- Completed: step 1")
+            // Round 3 (after compaction): final reply
+            .reply("All done after compaction")
+            .build();
+        // Seed usage high enough via long tool results so hybrid tracker crosses compact-at 600.
+        let src = r#"
+            (define compact-events '())
+            (deftool step-tool "Run step" {:n {:type :number}}
+              (lambda (n)
+                (str "step-" n "-" (string/repeat "abcdefghij" (if (= n 1) 80 220)))))
+            (defagent worker {:system "Be thorough."
+                              :model "fake-model"
+                              :tools [step-tool]
+                              :context-window 2000
+                              :compact-at 500
+                              :keep-recent-tokens 200
+                              :max-turns 5})
+            (let ((r (agent/run worker "Do two steps"
+                       {:on-compact (lambda (ev)
+                                      (set! compact-events (append compact-events (list ev))))})))
+              (list (:response r)
+                    (:compactions r)
+                    (:stop-reason r)
+                    (length compact-events)
+                    (:reason (car compact-events))
+                    (:strategy (car compact-events))))
+        "#;
+        let (res, rec) = if cooperative {
+            eval_with_fake(src, fake)
+        } else {
+            let interp = Interpreter::new();
+            reset_runtime_state();
+            let rec = fake.recorder();
+            register_test_provider(Box::new(fake));
+            let thunk = interp
+                .eval_str_compiled(&format!("(fn () {src})"))
+                .expect("compile host thunk");
+            let res = sema_core::call_callback(&interp.ctx, &thunk, &[]);
+            (res, rec)
+        };
+        let val = res.expect("proactive compaction run succeeds");
+        let items = val.as_seq().expect("list");
+        assert_eq!(items[0].as_str(), Some("All done after compaction"));
+        assert_eq!(items[1].as_int(), Some(1));
+        assert_eq!(items[2].as_keyword().as_deref(), Some("end-turn"));
+        assert_eq!(items[3].as_int(), Some(1));
+        assert_eq!(items[4].as_keyword().as_deref(), Some("proactive"));
+        assert_eq!(items[5].as_keyword().as_deref(), Some("live-prefix"));
+
+        let reqs = rec.requests();
+        assert_eq!(
+            reqs.len(),
+            4,
+            "2 tool rounds + 1 compaction + 1 final round"
+        );
+
+        // Request 3 (index 2) is the live-prefix compaction call: preserves system + tools.
+        assert_eq!(reqs[2].system.as_deref(), Some("Be thorough."));
+        assert!(
+            !reqs[2].tools.is_empty(),
+            "live-prefix compaction keeps tools intact for prompt-cache reuse"
+        );
+        assert!(reqs[2]
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .to_text()
+            .contains("## Objective"));
+
+        // Request 4 (index 3) is the post-compaction round: starts with checkpoint
+        // and has zero orphaned tool results.
+        let post_msgs = &reqs[3].messages;
+        assert!(post_msgs[0]
+            .content
+            .to_text()
+            .starts_with(sema_llm::context::COMPACTION_MARKER_PREFIX));
+        for m in post_msgs {
+            if m.role == "tool" {
+                let id = m.tool_call_id.as_deref().unwrap();
+                assert!(
+                    post_msgs
+                        .iter()
+                        .any(|a| a.tool_calls.iter().any(|tc| tc.id == id)),
+                    "orphaned tool result {id} after compaction"
+                );
+            }
+        }
+    };
+
+    run_case(true);
+    run_case(false);
+}
+
+#[test]
+fn agent_run_proactive_compaction_falls_back_to_flat_shrink_on_overflow() {
+    let fake = FakeProvider::builder("fake")
+        .model("fake-model")
+        // Round 1: tool call producing bulky output
+        .tool_call("c1", "bulk", serde_json::json!({}))
+        // Round 2: triggers proactive compaction -> live-prefix call overflows!
+        .error(LlmError::Api {
+            status: 400,
+            message: "prompt is too long: 210000 tokens > 200000 maximum".into(),
+        })
+        // Flat shrink attempt 0 (0.85) also overflows with 413!
+        .error(LlmError::Api {
+            status: 413,
+            message: "Request too large for model".into(),
+        })
+        // Flat shrink attempt 1 (0.70, ClipTools) succeeds!
+        .reply("## Objective\nRecovered via flat shrink")
+        // Final agent turn succeeds!
+        .reply("Recovered cleanly")
+        .build();
+    let src = r#"
+        (define strat nil)
+        (deftool bulk "Emit text" {}
+          (lambda () (string/repeat "0123456789" 300)))
+        (defagent bot {:model "fake-model"
+                       :tools [bulk]
+                       :context-window 2000
+                       :compact-at 400
+                       :keep-recent-tokens 100
+                       :max-turns 5})
+        (let ((r (agent/run bot "start"
+                   {:on-compact (lambda (ev) (set! strat (:strategy ev)))})))
+          (list (:response r) (:compactions r) strat))
+    "#;
+    let (res, rec) = eval_with_fake(src, fake);
+    let val = res.expect("flat shrink fallback succeeds");
+    let items = val.as_seq().expect("list");
+    assert_eq!(items[0].as_str(), Some("Recovered cleanly"));
+    assert_eq!(items[1].as_int(), Some(1));
+    assert_eq!(items[2].as_keyword().as_deref(), Some("flat-text"));
+
+    let reqs = rec.requests();
+    assert_eq!(reqs.len(), 5);
+    // Requests 2 and 3 (indices 2, 3) are flat shrink attempts: no tools attached.
+    assert!(reqs[2].tools.is_empty());
+    assert!(reqs[3].tools.is_empty());
+}
+
+#[test]
+fn agent_run_reactive_overflow_compacts_and_retries_and_respects_disable() {
+    let run_reactive = |cooperative: bool| {
+        let fake = FakeProvider::builder("fake")
+            .model("fake-model")
+            // Round 1: normal tool call
+            .tool_call("c1", "fetch", serde_json::json!({}))
+            // Round 2: provider rejects with context_length_exceeded
+            .error(LlmError::Api {
+                status: 400,
+                message: "This model's maximum context length is 128000 tokens.".into(),
+            })
+            // Reactive compaction (flat-text) succeeds
+            .reply("## Objective\nCompacted after overflow")
+            // Round 2 retry succeeds!
+            .reply("Recovered after overflow")
+            .build();
+        let src = r#"
+            (define reason nil)
+            (deftool fetch "Fetch data" {} (lambda () "fetched payload"))
+            (defagent bot {:model "fake-model" :tools [fetch] :max-turns 5})
+            (let ((r (agent/run bot "do work"
+                       {:on-compact (lambda (ev) (set! reason (:reason ev)))})))
+              (list (:response r) (:compactions r) (:stop-reason r) reason))
+        "#;
+        let (res, rec) = if cooperative {
+            eval_with_fake(src, fake)
+        } else {
+            let interp = Interpreter::new();
+            reset_runtime_state();
+            let rec = fake.recorder();
+            register_test_provider(Box::new(fake));
+            let thunk = interp
+                .eval_str_compiled(&format!("(fn () {src})"))
+                .expect("compile host thunk");
+            let res = sema_core::call_callback(&interp.ctx, &thunk, &[]);
+            (res, rec)
+        };
+        let val = res.expect("reactive overflow recovery succeeds");
+        let items = val.as_seq().expect("list");
+        assert_eq!(items[0].as_str(), Some("Recovered after overflow"));
+        assert_eq!(items[1].as_int(), Some(1));
+        assert_eq!(items[2].as_keyword().as_deref(), Some("end-turn"));
+        assert_eq!(items[3].as_keyword().as_deref(), Some("overflow"));
+        assert_eq!(rec.call_count(), 4);
+    };
+
+    run_reactive(true);
+    run_reactive(false);
+
+    // When :compaction #f is set, overflow error surfaces immediately without compacting.
+    let fake_disabled = FakeProvider::builder("fake")
+        .model("fake-model")
+        .tool_call("c1", "fetch", serde_json::json!({}))
+        .error(LlmError::Api {
+            status: 400,
+            message: "This model's maximum context length is 128000 tokens.".into(),
+        })
+        .build();
+    let disabled_src = r#"
+        (deftool fetch "Fetch data" {} (lambda () "fetched payload"))
+        (defagent bot {:model "fake-model" :tools [fetch] :compaction #f})
+        (agent/run bot "do work" {})
+    "#;
+    let (res_dis, rec_dis) = eval_with_fake(disabled_src, fake_disabled);
+    assert!(res_dis
+        .expect_err("disabled compaction must surface overflow")
+        .to_string()
+        .contains("maximum context length"));
+    assert_eq!(rec_dis.call_count(), 2);
+}
+
+#[test]
+fn agent_run_forwards_num_ctx_to_provider_request() {
+    let fake = FakeProvider::builder("fake")
+        .model("gemma4")
+        .reply("ok1")
+        .reply("ok2")
+        .build();
+    let src = r#"
+        (defagent local-bot {:model "gemma4" :num-ctx 32768})
+        (list
+          (agent/run local-bot "hi")
+          (:response (agent/run local-bot "hi2" {:num-ctx 65536})))
+    "#;
+    let (res, rec) = eval_with_fake(src, fake);
+    res.expect("num-ctx runs succeed");
+    let reqs = rec.requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].num_ctx, Some(32_768));
+    assert_eq!(reqs[1].num_ctx, Some(65_536));
+}
+
+#[test]
+fn agent_run_reactive_overflow_compacts_single_oversized_tool_turn() {
+    let fake = FakeProvider::builder("openai")
+        .model("gpt-4o-mini")
+        // Round 1: tool call returning one huge unbounded payload
+        .tool_call("c1", "huge-corpus", serde_json::json!({}))
+        // Round 2: overflows because the single tool turn itself exceeds 128K
+        .error(LlmError::Api {
+            status: 400,
+            message: "This model's maximum context length is 128000 tokens. However, your messages resulted in 143171 tokens.".into(),
+        })
+        // Reactive flat-text compaction summarizes the ENTIRE 3-message history (including the huge tool result)
+        .reply("## Objective\nSummarize corpus\n## Important Context\nMarker: OK_9942")
+        // Round 2 retry now sends a compact 1-message checkpoint and succeeds
+        .reply("Found OK_9942")
+        .build();
+    let src = r#"
+        (deftool huge-corpus "Return huge payload" {}
+          (lambda () (str (string/repeat "0123456789" 2500) " MARKER_OK_9942")))
+        (defagent bot {:model "gpt-4o-mini"
+                       :tools [huge-corpus]
+                       :max-tool-result-bytes nil
+                       :max-tool-result-lines nil
+                       :compact-at 300000
+                       :max-turns 4})
+        (let ((r (agent/run bot "inspect" {})))
+          (list (:response r) (:compactions r) (:stop-reason r)))
+    "#;
+    let (res, rec) = eval_with_fake(src, fake);
+    let val = res.expect("single oversized turn recovers on overflow");
+    let items = val.as_seq().unwrap();
+    assert_eq!(items[0].as_str(), Some("Found OK_9942"));
+    assert_eq!(items[1].as_int(), Some(1));
+    assert_eq!(items[2].as_keyword().as_deref(), Some("end-turn"));
+
+    let reqs = rec.requests();
+    assert_eq!(reqs.len(), 4);
+    // Request 2 (compaction) must have received the huge tool payload (not just the tiny user msg).
+    let compact_text = reqs[2].messages[0].content.to_text();
+    assert!(
+        compact_text.contains("MARKER_OK_9942"),
+        "full-history compaction must include the oversized tool result"
+    );
+    // Request 3 (retry) must be a compact 1-message checkpoint, NOT the 25 KB tool output.
+    assert_eq!(reqs[3].messages.len(), 1);
+    let retry_text = reqs[3].messages[0].content.to_text();
+    assert!(retry_text.starts_with(sema_llm::context::COMPACTION_MARKER_PREFIX));
+    assert!(
+        retry_text.len() < 1_000,
+        "retry must actually be smaller, got {}",
+        retry_text.len()
+    );
+}

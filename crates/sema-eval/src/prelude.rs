@@ -943,21 +943,62 @@ pub const PRELUDE: &str = r#"
 ;; path — never a dangling tool-call turn), then finishes if `:done` or recurses. Loop
 ;; bounds (max-turns, consecutive-error abort) are enforced in the Rust handle. The
 ;; synchronous path uses `__agent-run-blocking`.
+(define (__agent-compact-notify __res)
+  (let ((__cb (:callback __res))
+        (__ev (:event __res)))
+    (when (not (nil? __cb))
+      (try (__cb __ev) (catch __cb-err nil)))
+    nil))
+
+(define (__agent-compact-flat __h __attempt)
+  (if (>= __attempt 4)
+      (throw "context compaction failed after shrinking to minimum budget")
+      (try (__agent-compact-notify (__agent-compact-step __h :flat __attempt))
+           (catch __e
+             (if (and (< (+ __attempt 1) 4) (__agent-compact-retryable? __e))
+                 (__agent-compact-flat __h (+ __attempt 1))
+                 (throw __e))))))
+
+(define (__agent-compact-drive __h __reason)
+  (if (= __reason :proactive)
+      (try (__agent-compact-notify (__agent-compact-step __h :live-prefix 0))
+           (catch __e
+             (if (__agent-compact-retryable? __e)
+                 (__agent-compact-flat __h 0)
+                 (throw __e))))
+      (__agent-compact-flat __h 0)))
+
 (define (__agent-drive __h)
-  (let ((__r0 (__agent-step __h)))
-    ;; A streaming (:on-text) round hands back {:stream tok :on-text cb} instead
-    ;; of running inline: drive the deltas in TASK context (the callback may
-    ;; itself suspend; siblings interleave between delta batches), then apply the
-    ;; assembled response to the loop state (usage was accounted by the stream
-    ;; finalizer) to get the ordinary {:done :has-tools} map.
-    (let ((__r (if (nil? (:stream __r0))
-                   __r0
-                   (begin (__stream-drive (:stream __r0) (:on-text __r0))
-                          (__agent-stream-apply __h (:stream __r0))))))
-      (if (:has-tools __r)
-          (begin (__agent-exec-tools __h)
-                 (if (:done __r) (__agent-finish __h) (__agent-drive __h)))
-          (if (:done __r) (__agent-finish __h) (__agent-drive __h))))))
+  (let ((__r0 (try (__agent-step __h)
+                   (catch __err
+                     (let ((__rec (__agent-handle-error __h __err)))
+                       (if (nil? __rec) (throw __err) __rec))))))
+    ;; Proactive or reactive compaction signal: summarize older history
+    ;; cooperatively, then re-run this step on the compacted messages.
+    (if (not (nil? (:compact __r0)))
+        (begin (__agent-compact-drive __h (:compact __r0))
+               (__agent-drive __h))
+        ;; A streaming (:on-text) round hands back {:stream tok :on-text cb} instead
+        ;; of running inline: drive the deltas in TASK context (the callback may
+        ;; itself suspend; siblings interleave between delta batches), then apply the
+        ;; assembled response to the loop state (usage was accounted by the stream
+        ;; finalizer) to get the ordinary {:done :has-tools} map.
+        (let ((__r (if (nil? (:stream __r0))
+                       __r0
+                       (try (begin (__stream-drive (:stream __r0) (:on-text __r0))
+                                   (__agent-stream-apply __h (:stream __r0)))
+                            (catch __err
+                              (let ((__rec (__agent-handle-error __h __err)))
+                                (if (nil? __rec) (throw __err) __rec)))))))
+          (cond
+            ((not (nil? (:compact __r)))
+             (begin (__agent-compact-drive __h (:compact __r))
+                    (__agent-drive __h)))
+            ((:has-tools __r)
+             (begin (__agent-exec-tools __h)
+                    (if (:done __r) (__agent-finish __h) (__agent-drive __h))))
+            ((:done __r) (__agent-finish __h))
+            (else (__agent-drive __h)))))))
 
 ;; `:on-partial` egress for a run that ends by error or cancellation. `__agent-finish`
 ;; already builds the `{:response :messages :session}` map on that path (it is what the

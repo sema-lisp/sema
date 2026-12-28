@@ -101,11 +101,18 @@ Define an agent with a system prompt, tools, model, and turn limit.
    :tools [get-weather]
    :model "claude-haiku-4-5-20251001"
    :max-turns 3
-   :max-tokens 16384        ; optional output cap per turn (omit for provider default)
-   :temperature 0.2         ; optional sampling temperature
-   :reasoning-effort :low   ; optional reasoning tier
-   :timeout 60000           ; optional per-request timeout (ms)
-   :on-max-tokens :return}) ; :return (default), :continue, or :error
+   :max-tokens 16384               ; optional output cap per turn (omit for provider default)
+   :temperature 0.2                ; optional sampling temperature
+   :reasoning-effort :low          ; optional reasoning tier
+   :timeout 60000                  ; optional per-request timeout (ms)
+   :on-max-tokens :return          ; :return (default), :continue, or :error
+   :max-tool-result-bytes 51200    ; per-result cap in bytes (default 50 KiB; nil = unlimited)
+   :max-tool-result-lines 2000     ; per-result cap in lines (default 2000; nil = unlimited)
+   :compaction :auto               ; :auto/#t (default) or :none/#f
+   :context-window nil             ; explicit input window override (tokens)
+   :compact-at nil                 ; explicit compaction threshold (tokens)
+   :keep-recent-tokens 20000       ; recent history budget kept verbatim on compaction
+   :num-ctx nil})                  ; Ollama options.num_ctx override
 ```
 
 ### `agent/run`
@@ -124,6 +131,14 @@ An optional third argument takes per-run options. **Passing an options map chang
     {:max-tokens 32768             ; per-run overrides (precedence: run opts > agent > default)
      :reasoning-effort :high       ; reasoning effort for this run (see Completion)
      :on-max-tokens :return        ; :return (default), :continue, or :error
+     :compaction :auto             ; :auto/#t (default) or :none/#f
+     :max-tool-result-bytes 51200  ; per-tool-result byte cap (nil = unlimited)
+     :max-tool-result-lines 2000   ; per-tool-result line cap (nil = unlimited)
+     :context-window nil           ; explicit input window override (tokens)
+     :compact-at nil               ; explicit compaction threshold (tokens)
+     :keep-recent-tokens 20000     ; recent tokens kept verbatim during compaction
+     :num-ctx nil                  ; Ollama options.num_ctx override
+     :on-compact observe-compact   ; observe each compaction event — see below
      :messages prior-history       ; seed the loop with prior conversation
      :memory mem                   ; persistent thread — see Agent Memory
      :on-tool-call observe-tool     ; observe each tool call — see below
@@ -132,6 +147,7 @@ An optional third argument takes per-run options. **Passing an options map chang
 
 (:response result)     ; => the final answer string
 (:stop-reason result)  ; => :end-turn, :max-tokens, :max-turns, etc.
+(:compactions result)  ; => number of history compactions run in this call
 (:messages result)     ; => the full conversation (to continue or inspect)
 (:usage result)        ; => this turn's own token/cost tally, summed across
                        ;    every round of the tool loop — see Cost Tracking
@@ -195,6 +211,12 @@ never `async/await` or start I/O. It reports the rounds that completed; the text
 of a round still streaming when the cancel lands arrives through `:on-text`
 only. To persist the turns instead of holding them in memory, use `:memory` — a
 cancelled run writes its turns back to the thread too (see Agent Memory).
+
+**Long contexts and automatic compaction.** Large tool outputs are truncated at entry before entering history (default `51200` bytes and `2000` lines, keeping head and tail with a truncation notice; pass `nil` to `:max-tool-result-bytes` or `:max-tool-result-lines` to disable a limit).
+
+When `:compaction` is enabled (the default), the loop tracks input context usage using the provider's last measured prompt tokens plus an estimate for messages added since that call. Before the estimated input exceeds the compaction threshold (or if the provider returns a context-overflow error or silent overflow), the loop summarizes older messages into a structured checkpoint while keeping recent turns intact and never splitting a tool call from its tool results. It tries the live conversation prefix first, then falls back to progressive transcript shrinking if the compaction request itself overflows. Reactive overflow recovery retries up to 2 times before returning an error.
+
+Pass `:on-compact` to observe each compaction event. The callback receives a map with `:reason` (`:threshold`, `:overflow`, or `:silent-overflow`), `:tokens-before`, `:tokens-after`, `:messages-dropped`, `:messages-kept`, and `:used-fallback` (boolean). Its return value and errors are ignored.
 
 **Error recovery.** A tool that throws, isn't found, or is called with arguments
 that don't match its declared schema does **not** abort the run — the error is

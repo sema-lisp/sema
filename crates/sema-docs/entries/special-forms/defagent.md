@@ -15,6 +15,13 @@ Define an LLM agent. The `name` must be a symbol. The second argument is an opti
 - `:reasoning-effort` — optional reasoning tier (`:none`, `:minimal`, `:low`, `:medium`, `:high`, `:xhigh`)
 - `:timeout` — optional per-request timeout in milliseconds
 - `:on-max-tokens` — behavior when a plain-text reply hits `max_tokens`: `:return` (default), `:continue`, or `:error`
+- `:max-tool-result-bytes` — inline tool-result byte cap (default `51200`; `nil` for unlimited)
+- `:max-tool-result-lines` — inline tool-result line cap (default `2000`; `nil` for unlimited)
+- `:compaction` — automatic long-context compaction: `#t`/`:auto` (default) or `#f`/`:none`
+- `:context-window` — explicit context window override in tokens
+- `:compact-at` — explicit proactive compaction threshold in tokens
+- `:keep-recent-tokens` — recent history token budget preserved verbatim across compaction (default `20000`)
+- `:num-ctx` — Ollama KV-cache context size (`options.num_ctx`)
 
 The agent value is bound to `name` in the current environment and is also returned by the form. You can inspect an agent with accessor functions: `agent/name`, `agent/system`, `agent/tools`, `agent/model`, `agent/max-turns`, and `agent/max-tokens`. Use `agent?` to check if a value is an agent.
 

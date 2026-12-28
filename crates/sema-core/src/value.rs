@@ -853,6 +853,22 @@ pub struct Agent {
     pub reasoning_effort: Option<String>,
     pub timeout_ms: Option<u64>,
     pub on_max_tokens: Option<OnMaxTokens>,
+    /// Per-tool-result byte bound on entry to history. `None` uses the default (50 KiB),
+    /// `Some(None)` disables bounding (`nil`), `Some(Some(n))` sets an explicit byte cap.
+    pub max_tool_result_bytes: Option<Option<usize>>,
+    /// Per-tool-result line bound on entry to history. `None` uses the default (2,000),
+    /// `Some(None)` disables bounding (`nil`), `Some(Some(n))` sets an explicit line cap.
+    pub max_tool_result_lines: Option<Option<usize>>,
+    /// Compaction toggle. `None` auto-enables when the model's context window is known.
+    pub compaction: Option<bool>,
+    /// Explicit context window override in tokens (useful for custom/local models).
+    pub context_window: Option<u32>,
+    /// Explicit proactive compaction threshold in tokens.
+    pub compact_at: Option<u32>,
+    /// Recent token budget preserved verbatim across compaction (default 20,000).
+    pub keep_recent_tokens: Option<u32>,
+    /// Ollama KV-cache context size (`options.num_ctx`).
+    pub num_ctx: Option<u32>,
 }
 
 impl Agent {
@@ -953,6 +969,62 @@ impl Agent {
             None => None,
             Some(v) => OnMaxTokens::from_value(v)?,
         };
+        let parse_opt_bound = |key: &str| -> Result<Option<Option<usize>>, SemaError> {
+            match opts.get(&Value::keyword(key)) {
+                None => Ok(None),
+                Some(v) if v.is_nil() => Ok(Some(None)),
+                Some(v) => {
+                    let n = v
+                        .as_int()
+                        .ok_or_else(|| SemaError::type_error("positive integer", v.type_name()))?;
+                    let positive = usize::try_from(n).ok().filter(|&n| n > 0).ok_or_else(|| {
+                        SemaError::eval(format!(":{key} must be a positive integer or nil"))
+                    })?;
+                    Ok(Some(Some(positive)))
+                }
+            }
+        };
+        let parse_opt_u32 = |key: &str| -> Result<Option<u32>, SemaError> {
+            match opts.get(&Value::keyword(key)) {
+                None => Ok(None),
+                Some(v) if v.is_nil() => Ok(None),
+                Some(v) => {
+                    let n = v
+                        .as_int()
+                        .ok_or_else(|| SemaError::type_error("positive integer", v.type_name()))?;
+                    let positive = u32::try_from(n).ok().filter(|&n| n > 0).ok_or_else(|| {
+                        SemaError::eval(format!(":{key} must be a positive integer"))
+                    })?;
+                    Ok(Some(positive))
+                }
+            }
+        };
+        let max_tool_result_bytes = parse_opt_bound("max-tool-result-bytes")?;
+        let max_tool_result_lines = parse_opt_bound("max-tool-result-lines")?;
+        let compaction = match opts.get(&Value::keyword("compaction")) {
+            None => None,
+            Some(v) if v.is_nil() => None,
+            Some(v) if v.as_bool().is_some() => v.as_bool(),
+            Some(v) => {
+                let mode = v
+                    .as_keyword()
+                    .or_else(|| v.as_str().map(str::to_string))
+                    .ok_or_else(|| SemaError::type_error("boolean or keyword", v.type_name()))?;
+                match mode.as_str() {
+                    "none" | "off" | "disabled" => Some(false),
+                    "auto" | "on" | "enabled" => Some(true),
+                    other => {
+                        return Err(SemaError::eval(format!(
+                            "invalid :compaction value '{other}' (expected #t, #f, :auto, or :none)"
+                        )))
+                    }
+                }
+            }
+        };
+        let context_window = parse_opt_u32("context-window")?;
+        let compact_at = parse_opt_u32("compact-at")?;
+        let keep_recent_tokens = parse_opt_u32("keep-recent-tokens")?;
+        let num_ctx = parse_opt_u32("num-ctx")?;
 
         Ok(Agent {
             name,
@@ -965,6 +1037,13 @@ impl Agent {
             reasoning_effort,
             timeout_ms,
             on_max_tokens,
+            max_tool_result_bytes,
+            max_tool_result_lines,
+            compaction,
+            context_window,
+            compact_at,
+            keep_recent_tokens,
+            num_ctx,
         })
     }
 }

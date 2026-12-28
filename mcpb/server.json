@@ -7,13 +7,13 @@
     "url": "https://github.com/sema-lisp/sema",
     "source": "github"
   },
-  "version": "2.0.2",
+  "version": "2.2.0",
   "packages": [
     {
       "registryType": "mcpb",
-      "identifier": "https://github.com/sema-lisp/sema/releases/download/v2.0.2/sema.mcpb",
-      "version": "2.0.2",
-      "fileSha256": "36734e969010a5ca3530ae1334351cd5fc03f2f837a4eeb2203e4c0d06ef0eaf",
+      "identifier": "https://github.com/sema-lisp/sema/releases/download/v2.2.0/sema.mcpb",
+      "version": "2.2.0",
+      "fileSha256": "30fac3a3ee21ea3c7cfc316eeced7344731255a62beb6551f0e0330db303f315",
       "transport": {
         "type": "stdio"
       }

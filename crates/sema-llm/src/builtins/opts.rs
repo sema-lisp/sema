@@ -130,6 +130,76 @@ pub(super) fn parse_opt_on_max_tokens(
     sema_core::OnMaxTokens::from_value(v)
 }
 
+/// Read an optional positive integer u32 option (`None` = absent, `Some(None)` = nil,
+/// `Some(Some(n))` = positive value).
+pub(super) fn parse_opt_positive_u32(
+    opts: &BTreeMap<Value, Value>,
+    key: &str,
+) -> Result<Option<Option<u32>>, SemaError> {
+    let Some(v) = opts.get(&Value::keyword(key)) else {
+        return Ok(None);
+    };
+    if v.is_nil() {
+        return Ok(Some(None));
+    }
+    let n = v
+        .as_int()
+        .ok_or_else(|| SemaError::type_error("positive integer", v.type_name()))?;
+    let positive = u32::try_from(n)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| SemaError::eval(format!(":{key} must be a positive integer")))?;
+    Ok(Some(Some(positive)))
+}
+
+/// Read an optional positive integer bound (`None` = absent, `Some(None)` = nil/unlimited,
+/// `Some(Some(n))` = explicit cap).
+pub(super) fn parse_opt_bound(
+    opts: &BTreeMap<Value, Value>,
+    key: &str,
+) -> Result<Option<Option<usize>>, SemaError> {
+    let Some(v) = opts.get(&Value::keyword(key)) else {
+        return Ok(None);
+    };
+    if v.is_nil() {
+        return Ok(Some(None));
+    }
+    let n = v
+        .as_int()
+        .ok_or_else(|| SemaError::type_error("positive integer", v.type_name()))?;
+    let positive = usize::try_from(n)
+        .ok()
+        .filter(|&n| n > 0)
+        .ok_or_else(|| SemaError::eval(format!(":{key} must be a positive integer or nil")))?;
+    Ok(Some(Some(positive)))
+}
+
+/// Read an optional `:compaction` setting (`#t`/`#f`/`:auto`/`:none`).
+pub(super) fn parse_opt_compaction(
+    opts: &BTreeMap<Value, Value>,
+) -> Result<Option<bool>, SemaError> {
+    let Some(v) = opts.get(&Value::keyword("compaction")) else {
+        return Ok(None);
+    };
+    if v.is_nil() {
+        return Ok(None);
+    }
+    if let Some(b) = v.as_bool() {
+        return Ok(Some(b));
+    }
+    let mode = v
+        .as_keyword()
+        .or_else(|| v.as_str().map(str::to_string))
+        .ok_or_else(|| SemaError::type_error("boolean or keyword", v.type_name()))?;
+    match mode.as_str() {
+        "none" | "off" | "disabled" => Ok(Some(false)),
+        "auto" | "on" | "enabled" => Ok(Some(true)),
+        other => Err(SemaError::eval(format!(
+            "invalid :compaction value '{other}' (expected #t, #f, :auto, or :none)"
+        ))),
+    }
+}
+
 /// Read an optional list-of-strings option for observability tags: `:tags ["a" "b"]`,
 /// or a lone string `:tags "a"`. Non-string elements are skipped.
 pub(super) fn get_opt_string_list(opts: &BTreeMap<Value, Value>, key: &str) -> Vec<String> {

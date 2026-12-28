@@ -16,7 +16,10 @@ hand it to a workflow `step` via `:agent` to run it as a journaled step.
 `deftool` values), `:model` (provider model id; omit for the default), `:max-turns` (tool-loop
 cap, default `10`), `:max-tokens` (positive integer output cap; omit for provider default),
 `:temperature`, `:reasoning-effort`, `:timeout` (milliseconds), `:on-max-tokens` (`:return`,
-`:continue`, or `:error`), and `:name` (empty for an anonymous agent).
+`:continue`, or `:error`), `:max-tool-result-bytes` (default `51200`; `nil` for unlimited),
+`:max-tool-result-lines` (default `2000`; `nil` for unlimited), `:compaction` (`:auto`/`#t`
+default, or `:none`/`#f`), `:context-window`, `:compact-at`, `:keep-recent-tokens` (default
+`20000`), `:num-ctx` (Ollama `options.num_ctx`), and `:name` (empty for an anonymous agent).
 
 ```sema
 (deftool get-weather "Get weather" {:city {:type :string}}

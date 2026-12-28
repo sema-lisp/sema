@@ -407,6 +407,9 @@ fn chat_body(request: &ChatRequest, model: &str, stream: bool) -> serde_json::Va
     if let Some(max_tokens) = request.max_tokens {
         options.insert("num_predict".to_string(), serde_json::json!(max_tokens));
     }
+    if let Some(num_ctx) = request.num_ctx {
+        options.insert("num_ctx".to_string(), serde_json::json!(num_ctx));
+    }
     if let Some(temp) = request.temperature {
         options.insert("temperature".to_string(), serde_json::json!(temp));
     }
@@ -488,5 +491,17 @@ mod tests {
         let req = ChatRequest::new("gemma4".into(), vec![ChatMessage::new("user", "hi")]);
         let body = chat_body(&req, "gemma4", false);
         assert!(body.pointer("/options/num_predict").is_none());
+        assert!(body.pointer("/options/num_ctx").is_none());
+    }
+
+    #[test]
+    fn num_ctx_serializes_into_ollama_options() {
+        let mut req = ChatRequest::new("gemma4".into(), vec![ChatMessage::new("user", "hi")]);
+        req.num_ctx = Some(65_536);
+        let body = chat_body(&req, "gemma4", false);
+        assert_eq!(
+            body.pointer("/options/num_ctx").and_then(|v| v.as_u64()),
+            Some(65_536)
+        );
     }
 }

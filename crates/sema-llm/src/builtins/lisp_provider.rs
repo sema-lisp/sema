@@ -116,6 +116,9 @@ pub(super) fn chat_request_to_value(request: &ChatRequest) -> Value {
     if let Some(timeout_ms) = request.timeout_ms {
         map.insert(Value::keyword("timeout"), Value::int(timeout_ms as i64));
     }
+    if let Some(num_ctx) = request.num_ctx {
+        map.insert(Value::keyword("num-ctx"), Value::int(num_ctx as i64));
+    }
 
     if !request.tools.is_empty() {
         let tools: Vec<Value> = request

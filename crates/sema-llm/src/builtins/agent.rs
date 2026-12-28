@@ -134,6 +134,139 @@ fn max_tokens_abort_error(max_tokens: Option<u32>) -> String {
     }
 }
 
+/// Per-run context management settings resolved with precedence `run opts > agent > defaults`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct AgentContextConfig {
+    pub(super) tool_result_bounds: crate::context::ToolResultBounds,
+    pub(super) compaction_enabled: bool,
+    pub(super) context_window: Option<u32>,
+    pub(super) compact_at: Option<u32>,
+    pub(super) keep_recent_tokens: u32,
+    pub(super) num_ctx: Option<u32>,
+}
+
+impl Default for AgentContextConfig {
+    fn default() -> Self {
+        Self {
+            tool_result_bounds: crate::context::ToolResultBounds::default(),
+            compaction_enabled: true,
+            context_window: None,
+            compact_at: None,
+            keep_recent_tokens: crate::context::DEFAULT_KEEP_RECENT_TOKENS,
+            num_ctx: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactReason {
+    Proactive,
+    Overflow,
+}
+
+impl CompactReason {
+    fn as_keyword_name(self) -> &'static str {
+        match self {
+            Self::Proactive => "proactive",
+            Self::Overflow => "overflow",
+        }
+    }
+}
+
+struct PendingCompaction {
+    reason: CompactReason,
+    cut: crate::context::CutDecision,
+    tokens_before: u32,
+    messages_before: usize,
+}
+
+fn resolve_effective_model_and_provider(model: &str) -> (String, String) {
+    PROVIDER_REGISTRY.with(|reg| {
+        let reg = reg.borrow();
+        if let Some(p) = reg.default_provider() {
+            let effective_model = if model.is_empty() {
+                p.default_model().to_string()
+            } else {
+                model.to_string()
+            };
+            (p.name().to_string(), effective_model)
+        } else {
+            (String::new(), model.to_string())
+        }
+    })
+}
+
+fn resolve_input_window(
+    provider: &str,
+    model: &str,
+    explicit_window: Option<u32>,
+    num_ctx: Option<u32>,
+) -> Option<u32> {
+    if let Some(w) = explicit_window {
+        return Some(w);
+    }
+    if let Some(n) = num_ctx {
+        return Some(n);
+    }
+    pricing::model_limits_for(provider, model).and_then(|l| l.input_window())
+}
+
+fn proactive_compact_threshold(
+    input_window: Option<u32>,
+    explicit_compact_at: Option<u32>,
+) -> Option<u32> {
+    if let Some(explicit) = explicit_compact_at {
+        return Some(explicit);
+    }
+    input_window.map(|w| crate::context::compute_compact_threshold(w, None))
+}
+
+fn compact_event_value(
+    reason: CompactReason,
+    messages_before: usize,
+    messages_after: usize,
+    tokens_before: u32,
+    tokens_after: u32,
+    strategy: &str,
+    summary: &str,
+) -> Value {
+    let mut map = BTreeMap::new();
+    map.insert(
+        Value::keyword("reason"),
+        Value::keyword(reason.as_keyword_name()),
+    );
+    map.insert(
+        Value::keyword("messages-before"),
+        Value::int(messages_before as i64),
+    );
+    map.insert(
+        Value::keyword("messages-after"),
+        Value::int(messages_after as i64),
+    );
+    map.insert(
+        Value::keyword("tokens-before"),
+        Value::int(tokens_before as i64),
+    );
+    map.insert(
+        Value::keyword("tokens-after"),
+        Value::int(tokens_after as i64),
+    );
+    map.insert(Value::keyword("strategy"), Value::keyword(strategy));
+    map.insert(Value::keyword("summary"), Value::string(summary));
+    Value::map(map)
+}
+
+fn compact_signal_map(reason: CompactReason) -> Value {
+    let mut map = BTreeMap::new();
+    map.insert(
+        Value::keyword("compact"),
+        Value::keyword(reason.as_keyword_name()),
+    );
+    map.insert(Value::keyword("done"), Value::bool(false));
+    map.insert(Value::keyword("has-tools"), Value::bool(false));
+    Value::map(map)
+}
+
 struct ResolvedAgentRunOpts {
     model: String,
     max_tokens: Option<u32>,
@@ -142,6 +275,7 @@ struct ResolvedAgentRunOpts {
     timeout_ms: Option<u64>,
     max_rounds: usize,
     on_max_tokens: sema_core::OnMaxTokens,
+    context_cfg: AgentContextConfig,
 }
 
 /// Resolve per-run overrides with precedence `agent/run opts > agent > None/default`.
@@ -157,6 +291,23 @@ fn resolve_agent_run_overrides(
         timeout_ms: agent.timeout_ms,
         max_rounds: agent.max_turns,
         on_max_tokens: agent.on_max_tokens.unwrap_or_default(),
+        context_cfg: AgentContextConfig {
+            tool_result_bounds: crate::context::ToolResultBounds {
+                max_bytes: agent
+                    .max_tool_result_bytes
+                    .unwrap_or(Some(crate::context::DEFAULT_MAX_TOOL_RESULT_BYTES)),
+                max_lines: agent
+                    .max_tool_result_lines
+                    .unwrap_or(Some(crate::context::DEFAULT_MAX_TOOL_RESULT_LINES)),
+            },
+            compaction_enabled: agent.compaction.unwrap_or(true),
+            context_window: agent.context_window,
+            compact_at: agent.compact_at,
+            keep_recent_tokens: agent
+                .keep_recent_tokens
+                .unwrap_or(crate::context::DEFAULT_KEEP_RECENT_TOKENS),
+            num_ctx: agent.num_ctx,
+        },
     };
     if let Some(o) = opts {
         if let Some(m) = o.opt_str("model") {
@@ -196,6 +347,27 @@ fn resolve_agent_run_overrides(
         if let Some(omt) = parse_opt_on_max_tokens(o)? {
             resolved.on_max_tokens = omt;
         }
+        if let Some(b) = parse_opt_bound(o, "max-tool-result-bytes")? {
+            resolved.context_cfg.tool_result_bounds.max_bytes = b;
+        }
+        if let Some(l) = parse_opt_bound(o, "max-tool-result-lines")? {
+            resolved.context_cfg.tool_result_bounds.max_lines = l;
+        }
+        if let Some(c) = parse_opt_compaction(o)? {
+            resolved.context_cfg.compaction_enabled = c;
+        }
+        if let Some(w) = parse_opt_positive_u32(o, "context-window")? {
+            resolved.context_cfg.context_window = w;
+        }
+        if let Some(at) = parse_opt_positive_u32(o, "compact-at")? {
+            resolved.context_cfg.compact_at = at;
+        }
+        if let Some(Some(k)) = parse_opt_positive_u32(o, "keep-recent-tokens")? {
+            resolved.context_cfg.keep_recent_tokens = k;
+        }
+        if let Some(nc) = parse_opt_positive_u32(o, "num-ctx")? {
+            resolved.context_cfg.num_ctx = nc;
+        }
     }
     Ok(resolved)
 }
@@ -204,6 +376,7 @@ pub(super) struct ToolLoopOutcome {
     pub(super) content: String,
     pub(super) messages: Vec<ChatMessage>,
     pub(super) stop_reason: String,
+    pub(super) compactions: usize,
 }
 
 /// Per-run state for the non-blocking runtime agent loop. Lives in the thread-local
@@ -224,11 +397,19 @@ pub(super) struct AgentLoopState {
     reasoning_effort: Option<String>,
     timeout_ms: Option<u64>,
     on_max_tokens: sema_core::OnMaxTokens,
+    context_cfg: AgentContextConfig,
+    context_tracker: crate::context::ContextTracker,
+    last_sent_msg_count: usize,
+    compactions: usize,
+    overflow_retries: usize,
+    compacted_this_round: bool,
+    pending_compact: Option<PendingCompaction>,
     on_tool_call: Option<Value>,
     /// The `:authorize-tool-call` callback: asked once per call, after validation
     /// and before the handler runs. Only the keyword `:allow` lets the handler run.
     authorize_tool_call: Option<Value>,
     on_text: Option<Value>,
+    on_compact: Option<Value>,
     round: usize,
     max_rounds: usize,
     continuations: usize,
@@ -434,6 +615,9 @@ pub(super) fn agent_begin(args: &[Value]) -> Result<Value, SemaError> {
     let on_text = opts
         .as_ref()
         .and_then(|o| o.get(&Value::keyword("on-text")).cloned());
+    let on_compact = opts
+        .as_ref()
+        .and_then(|o| o.get(&Value::keyword("on-compact")).cloned());
     let authorize_tool_call = authorize_option(opts.as_deref())?;
     let resolved = resolve_agent_run_overrides(&agent, opts.as_deref())?;
 
@@ -558,9 +742,17 @@ pub(super) fn agent_begin(args: &[Value]) -> Result<Value, SemaError> {
         reasoning_effort: resolved.reasoning_effort,
         timeout_ms: resolved.timeout_ms,
         on_max_tokens: resolved.on_max_tokens,
+        context_cfg: resolved.context_cfg,
+        context_tracker: crate::context::ContextTracker::default(),
+        last_sent_msg_count: 0,
+        compactions: 0,
+        overflow_retries: 0,
+        compacted_this_round: false,
+        pending_compact: None,
         on_tool_call,
         authorize_tool_call,
         on_text,
+        on_compact,
         round: 0,
         max_rounds,
         continuations: 0,
@@ -623,6 +815,8 @@ pub(super) fn chat_begin(args: &[Value]) -> Result<Value, SemaError> {
     let mut reasoning_effort = None;
     let mut timeout_ms = None;
     let mut on_max_tokens = sema_core::OnMaxTokens::Return;
+    let mut context_cfg = AgentContextConfig::default();
+    let mut on_compact: Option<Value> = None;
     let mut tools: Vec<Value> = Vec::new();
     let mut tool_mode = "auto".to_string();
     let mut max_tool_rounds = 10usize;
@@ -641,6 +835,28 @@ pub(super) fn chat_begin(args: &[Value]) -> Result<Value, SemaError> {
         if let Some(omt) = parse_opt_on_max_tokens(o)? {
             on_max_tokens = omt;
         }
+        if let Some(b) = parse_opt_bound(o, "max-tool-result-bytes")? {
+            context_cfg.tool_result_bounds.max_bytes = b;
+        }
+        if let Some(l) = parse_opt_bound(o, "max-tool-result-lines")? {
+            context_cfg.tool_result_bounds.max_lines = l;
+        }
+        if let Some(c) = parse_opt_compaction(o)? {
+            context_cfg.compaction_enabled = c;
+        }
+        if let Some(w) = parse_opt_positive_u32(o, "context-window")? {
+            context_cfg.context_window = w;
+        }
+        if let Some(at) = parse_opt_positive_u32(o, "compact-at")? {
+            context_cfg.compact_at = at;
+        }
+        if let Some(Some(k)) = parse_opt_positive_u32(o, "keep-recent-tokens")? {
+            context_cfg.keep_recent_tokens = k;
+        }
+        if let Some(nc) = parse_opt_positive_u32(o, "num-ctx")? {
+            context_cfg.num_ctx = nc;
+        }
+        on_compact = o.get(&Value::keyword("on-compact")).cloned();
         on_tool_call = o.get(&Value::keyword("on-tool-call")).cloned();
         if let Some(t) = o.get(&Value::keyword("tools")).and_then(|v| v.as_seq()) {
             tools = t.to_vec();
@@ -706,9 +922,17 @@ pub(super) fn chat_begin(args: &[Value]) -> Result<Value, SemaError> {
         reasoning_effort,
         timeout_ms,
         on_max_tokens,
+        context_cfg,
+        context_tracker: crate::context::ContextTracker::default(),
+        last_sent_msg_count: 0,
+        compactions: 0,
+        overflow_retries: 0,
+        compacted_this_round: false,
+        pending_compact: None,
         on_tool_call,
         authorize_tool_call: None, // llm/chat has no per-call authorization hook
         on_text: None,             // llm/chat doesn't stream
+        on_compact,
         round: 0,
         max_rounds: max_tool_rounds,
         continuations: 0,
@@ -756,6 +980,40 @@ pub(super) fn agent_apply_step_response(
         let st = slab
             .get_mut(&token)
             .ok_or_else(|| SemaError::Llm("agent-run handle not found".to_string()))?;
+        let (provider_name, effective_model) = resolve_effective_model_and_provider(&st.model);
+        if st.context_cfg.compaction_enabled
+            && st.messages.len() >= 2
+            && st.overflow_retries < crate::context::MAX_OVERFLOW_RETRIES
+        {
+            let input_window = resolve_input_window(
+                &provider_name,
+                &effective_model,
+                st.context_cfg.context_window,
+                st.context_cfg.num_ctx,
+            );
+            if crate::context::is_silent_context_overflow(&provider_name, &resp, input_window) {
+                if let Some(cut) = crate::context::find_cut_point(
+                    &st.messages,
+                    st.context_cfg.keep_recent_tokens,
+                    true,
+                ) {
+                    st.overflow_retries += 1;
+                    let measured = crate::context::total_input_tokens(&provider_name, &resp.usage);
+                    st.pending_compact = Some(PendingCompaction {
+                        reason: CompactReason::Overflow,
+                        cut,
+                        tokens_before: measured,
+                        messages_before: st.messages.len(),
+                    });
+                    return Ok(compact_signal_map(CompactReason::Overflow));
+                }
+            }
+        }
+        st.context_tracker
+            .record_usage(&provider_name, &resp.usage, st.last_sent_msg_count);
+        st.overflow_retries = 0;
+        st.compacted_this_round = false;
+
         let truncated = crate::types::is_max_tokens_stop(resp.stop_reason.as_deref());
         st.last_stop_reason = resp.stop_reason.clone();
         let has_tools = !resp.tool_calls.is_empty();
@@ -857,26 +1115,73 @@ pub(super) fn agent_step(ctx: &EvalContext, token: u64) -> sema_core::runtime::N
     use sema_core::runtime::NativeOutcome;
 
     // Short-borrow: bail out if the loop is already done (round cap / consec-error
-    // abort), else build the request + snapshot on_text; then drop the borrow.
+    // abort), trigger proactive compaction if over threshold, else build the request
+    // + snapshot on_text; then drop the borrow.
     enum StepPrep {
         Done,
+        Compact(CompactReason),
         Run(Box<ChatRequest>, Option<Value>),
     }
     let prep = AGENT_RUNS.with(|r| {
-        let slab = r.borrow();
+        let mut slab = r.borrow_mut();
         let st = slab
-            .get(&token)
+            .get_mut(&token)
             .ok_or_else(|| SemaError::Llm("agent-run handle not found".to_string()))?;
         if st.done {
             return Ok(StepPrep::Done);
         }
+        let estimated = st.context_tracker.estimate_context_tokens(
+            st.system.as_deref(),
+            &st.tool_schemas,
+            &st.messages,
+        );
+        let need_window = st.max_tokens.is_some()
+            || (st.context_cfg.compaction_enabled
+                && !st.compacted_this_round
+                && st.messages.len() >= 2
+                && st.context_cfg.compact_at.is_none());
+        let input_window = if need_window {
+            let (provider_name, effective_model) = resolve_effective_model_and_provider(&st.model);
+            resolve_input_window(
+                &provider_name,
+                &effective_model,
+                st.context_cfg.context_window,
+                st.context_cfg.num_ctx,
+            )
+        } else {
+            st.context_cfg.context_window.or(st.context_cfg.num_ctx)
+        };
+        if st.context_cfg.compaction_enabled && !st.compacted_this_round && st.messages.len() >= 2 {
+            if let Some(threshold) =
+                proactive_compact_threshold(input_window, st.context_cfg.compact_at)
+            {
+                if estimated >= threshold {
+                    if let Some(cut) = crate::context::find_cut_point(
+                        &st.messages,
+                        st.context_cfg.keep_recent_tokens,
+                        false,
+                    ) {
+                        st.pending_compact = Some(PendingCompaction {
+                            reason: CompactReason::Proactive,
+                            cut,
+                            tokens_before: estimated,
+                            messages_before: st.messages.len(),
+                        });
+                        return Ok(StepPrep::Compact(CompactReason::Proactive));
+                    }
+                }
+            }
+        }
         let mut request = ChatRequest::new(st.model.clone(), st.messages.clone());
-        request.max_tokens = st.max_tokens;
+        request.max_tokens =
+            crate::context::fit_output_tokens(st.max_tokens, estimated, input_window);
         request.temperature = st.temperature;
         request.system = st.system.clone();
         request.reasoning_effort = st.reasoning_effort.clone();
         request.timeout_ms = st.timeout_ms;
+        request.num_ctx = st.context_cfg.num_ctx;
         request.tools = st.tool_schemas.clone();
+        st.last_sent_msg_count = st.messages.len();
         Ok::<_, SemaError>(StepPrep::Run(Box::new(request), st.on_text.clone()))
     })?;
 
@@ -886,6 +1191,9 @@ pub(super) fn agent_step(ctx: &EvalContext, token: u64) -> sema_core::runtime::N
             map.insert(Value::keyword("done"), Value::bool(true));
             map.insert(Value::keyword("has-tools"), Value::bool(false));
             return Ok(NativeOutcome::Return(Value::map(map)));
+        }
+        StepPrep::Compact(reason) => {
+            return Ok(NativeOutcome::Return(compact_signal_map(reason)));
         }
         StepPrep::Run(req, on_text) => (*req, on_text),
     };
@@ -1050,6 +1358,161 @@ pub(super) fn agent_exec_tools(ctx: &EvalContext, token: u64) -> sema_core::runt
     Ok(NativeOutcome::Return(Value::nil()))
 }
 
+/// `__agent-handle-error(token, err) → {:compact :overflow} | nil`.
+/// Inspects a provider error caught in `__agent-drive`. If it is a context-overflow
+/// error, compaction is enabled, retries remain, and a valid cut point exists, queues
+/// a reactive compaction and returns the compact signal; otherwise returns `nil` so
+/// `__agent-drive` rethrows the original error verbatim.
+pub(super) fn agent_handle_error(token: u64, err_text: &str) -> Result<Value, SemaError> {
+    if !crate::context::is_context_overflow_error(err_text) {
+        return Ok(Value::nil());
+    }
+    AGENT_RUNS.with(|r| {
+        let mut slab = r.borrow_mut();
+        let Some(st) = slab.get_mut(&token) else {
+            return Ok(Value::nil());
+        };
+        if !st.context_cfg.compaction_enabled
+            || st.overflow_retries >= crate::context::MAX_OVERFLOW_RETRIES
+        {
+            return Ok(Value::nil());
+        }
+        let Some(cut) =
+            crate::context::find_cut_point(&st.messages, st.context_cfg.keep_recent_tokens, true)
+        else {
+            return Ok(Value::nil());
+        };
+        let estimated = st.context_tracker.estimate_context_tokens(
+            st.system.as_deref(),
+            &st.tool_schemas,
+            &st.messages,
+        );
+        st.overflow_retries += 1;
+        st.pending_compact = Some(PendingCompaction {
+            reason: CompactReason::Overflow,
+            cut,
+            tokens_before: estimated,
+            messages_before: st.messages.len(),
+        });
+        Ok(compact_signal_map(CompactReason::Overflow))
+    })
+}
+
+/// Apply a completed compaction summary to the slab entry and build `{:callback :event}`
+/// for `__agent-compact-notify`.
+fn agent_apply_compaction_summary(
+    token: u64,
+    strategy: &'static str,
+    summary: String,
+) -> Result<Value, SemaError> {
+    AGENT_RUNS.with(|r| {
+        let mut slab = r.borrow_mut();
+        let st = slab
+            .get_mut(&token)
+            .ok_or_else(|| SemaError::Llm("agent-run handle not found".to_string()))?;
+        let pending = st
+            .pending_compact
+            .take()
+            .ok_or_else(|| SemaError::Llm("no pending compaction for agent run".to_string()))?;
+        let compacted = crate::context::apply_compaction(&st.messages, &pending.cut, &summary);
+        let messages_after = compacted.len();
+        st.messages = compacted;
+        st.context_tracker.reset();
+        st.compactions += 1;
+        if pending.reason == CompactReason::Proactive {
+            st.compacted_this_round = true;
+        }
+        let tokens_after = st.context_tracker.estimate_context_tokens(
+            st.system.as_deref(),
+            &st.tool_schemas,
+            &st.messages,
+        );
+        let event = compact_event_value(
+            pending.reason,
+            pending.messages_before,
+            messages_after,
+            pending.tokens_before,
+            tokens_after,
+            strategy,
+            &summary,
+        );
+        let mut out = BTreeMap::new();
+        out.insert(
+            Value::keyword("callback"),
+            st.on_compact.clone().unwrap_or_else(Value::nil),
+        );
+        out.insert(Value::keyword("event"), event);
+        Ok(Value::map(out))
+    })
+}
+
+/// `__agent-compact-step(token, strategy, attempt) → {:callback cb :event ev}`.
+/// Drives one compaction summary call (either `:live-prefix` or `:flat` at shrink
+/// attempt `0..4`) cooperatively on the runtime External wait, or synchronously on host.
+pub(super) fn agent_compact_step(
+    token: u64,
+    strategy: &str,
+    attempt: usize,
+) -> sema_core::runtime::NativeResult {
+    use sema_core::runtime::NativeOutcome;
+
+    let (request, strategy_label): (ChatRequest, &'static str) = AGENT_RUNS.with(|r| {
+        let slab = r.borrow();
+        let st = slab
+            .get(&token)
+            .ok_or_else(|| SemaError::Llm("agent-run handle not found".to_string()))?;
+        let pending = st
+            .pending_compact
+            .as_ref()
+            .ok_or_else(|| SemaError::Llm("no pending compaction for agent run".to_string()))?;
+        let prefix = &st.messages[..pending.cut.cut_index];
+        let (provider_name, effective_model) = resolve_effective_model_and_provider(&st.model);
+        let input_window = resolve_input_window(
+            &provider_name,
+            &effective_model,
+            st.context_cfg.context_window,
+            st.context_cfg.num_ctx,
+        );
+        if strategy == "live-prefix" {
+            let req = crate::context::build_live_prefix_compaction_request(
+                &st.model,
+                st.system.as_deref(),
+                &st.tool_schemas,
+                prefix,
+                pending.cut.is_split_turn,
+                st.timeout_ms,
+                st.context_cfg.num_ctx,
+            );
+            Ok::<_, SemaError>((req, "live-prefix"))
+        } else {
+            let req = crate::context::build_flat_compaction_request(
+                &st.model,
+                prefix,
+                pending.cut.is_split_turn,
+                attempt,
+                input_window,
+                st.timeout_ms,
+                st.context_cfg.num_ctx,
+            );
+            Ok::<_, SemaError>((req, "flat-text"))
+        }
+    })?;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    if sema_core::in_runtime_quantum() {
+        return do_complete_runtime_suspend(
+            request,
+            CompleteFinalize::new(move |resp| {
+                agent_apply_compaction_summary(token, strategy_label, resp.content)
+            }),
+        );
+    }
+
+    let response = do_complete(request)?.charge()?;
+    agent_apply_compaction_summary(token, strategy_label, response.content)
+        .map(NativeOutcome::Return)
+}
+
 /// Push a correlated `tool_result` message for `tc` into the agent slab and
 /// update the consecutive-error counter (aborting the loop past the cap, so
 /// `__agent-finish` raises the same failure the blocking path returns). Shared by
@@ -1062,10 +1525,12 @@ pub(super) fn record_tool_result(token: u64, tc: &ToolCall, result: String, is_e
             Some(st) => st,
             None => return,
         };
+        let bounded =
+            crate::context::truncate_tool_result(&result, st.context_cfg.tool_result_bounds);
         st.messages.push(ChatMessage::tool_result(
             tc.id.clone(),
             tc.name.clone(),
-            result,
+            bounded,
         ));
         if is_error {
             st.consecutive_errors += 1;
@@ -1668,6 +2133,10 @@ pub(super) fn agent_finish(token: u64, finish_error: Option<String>) -> Result<V
         map.insert(Value::keyword("usage"), agent_usage_value(&usage));
         let stop_reason = normalize_stop_reason(st.last_stop_reason.as_deref(), st.hit_max_turns);
         map.insert(Value::keyword("stop-reason"), Value::keyword(&stop_reason));
+        map.insert(
+            Value::keyword("compactions"),
+            Value::int(st.compactions as i64),
+        );
         Ok(Value::map(map))
     } else {
         Ok(Value::string(&result))
@@ -1706,6 +2175,117 @@ pub(super) fn agent_stream_apply(agent_token: u64, stream_token: u64) -> Result<
     agent_apply_step_response(agent_token, resp)
 }
 
+/// Synchronous compaction helper for `run_tool_loop`: tries cache-reusing live
+/// prefix for proactive compaction, then falls back to flat-text progressive shrink
+/// across `SHRINK_RATIOS` on retryable errors.
+#[allow(clippy::too_many_arguments)]
+fn compact_messages_sync(
+    ctx: &EvalContext,
+    messages: &mut Vec<ChatMessage>,
+    tracker: &mut crate::context::ContextTracker,
+    reason: CompactReason,
+    cut: &crate::context::CutDecision,
+    tokens_before: u32,
+    model: &str,
+    system: Option<&str>,
+    tool_schemas: &[ToolSchema],
+    input_window: Option<u32>,
+    timeout_ms: Option<u64>,
+    num_ctx: Option<u32>,
+    on_compact: Option<&Value>,
+) -> Result<(), SemaError> {
+    let prefix = &messages[..cut.cut_index];
+    let messages_before = messages.len();
+
+    let (summary, strategy): (String, &'static str) = if reason == CompactReason::Proactive {
+        let live_req = crate::context::build_live_prefix_compaction_request(
+            model,
+            system,
+            tool_schemas,
+            prefix,
+            cut.is_split_turn,
+            timeout_ms,
+            num_ctx,
+        );
+        match do_complete(live_req).and_then(|c| c.charge()) {
+            Ok(resp) => (resp.content, "live-prefix"),
+            Err(err) if crate::context::is_compaction_retryable_error(&err.to_string()) => (
+                compact_flat_sync(
+                    model,
+                    prefix,
+                    cut.is_split_turn,
+                    input_window,
+                    timeout_ms,
+                    num_ctx,
+                )?,
+                "flat-text",
+            ),
+            Err(err) => return Err(err),
+        }
+    } else {
+        (
+            compact_flat_sync(
+                model,
+                prefix,
+                cut.is_split_turn,
+                input_window,
+                timeout_ms,
+                num_ctx,
+            )?,
+            "flat-text",
+        )
+    };
+
+    *messages = crate::context::apply_compaction(messages, cut, &summary);
+    tracker.reset();
+    let tokens_after = tracker.estimate_context_tokens(system, tool_schemas, messages);
+    if let Some(cb) = on_compact {
+        let event = compact_event_value(
+            reason,
+            messages_before,
+            messages.len(),
+            tokens_before,
+            tokens_after,
+            strategy,
+            &summary,
+        );
+        let _ = sema_core::call_callback(ctx, cb, &[event]);
+    }
+    Ok(())
+}
+
+fn compact_flat_sync(
+    model: &str,
+    prefix: &[ChatMessage],
+    is_split_turn: bool,
+    input_window: Option<u32>,
+    timeout_ms: Option<u64>,
+    num_ctx: Option<u32>,
+) -> Result<String, SemaError> {
+    let mut last_err = None;
+    for attempt in 0..crate::context::SHRINK_RATIOS.len() {
+        let req = crate::context::build_flat_compaction_request(
+            model,
+            prefix,
+            is_split_turn,
+            attempt,
+            input_window,
+            timeout_ms,
+            num_ctx,
+        );
+        match do_complete(req).and_then(|c| c.charge()) {
+            Ok(resp) => return Ok(resp.content),
+            Err(err) if crate::context::is_compaction_retryable_error(&err.to_string()) => {
+                last_err = Some(err);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        SemaError::Llm("context compaction failed after shrinking to minimum budget".to_string())
+    }))
+}
+
 /// The tool execution loop: send -> check for tool_calls -> execute -> send results -> repeat.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn run_tool_loop(
@@ -1718,12 +2298,14 @@ pub(super) fn run_tool_loop(
     reasoning_effort: Option<String>,
     timeout_ms: Option<u64>,
     on_max_tokens: sema_core::OnMaxTokens,
+    context_cfg: AgentContextConfig,
     tools: &[Value],
     tool_schemas: &[ToolSchema],
     max_rounds: usize,
     on_tool_call: Option<&Value>,
     authorize_tool_call: Option<&Value>,
     on_text: Option<&Value>,
+    on_compact: Option<&Value>,
     agent_name: Option<&str>,
     ids: ConvScope,
 ) -> Result<ToolLoopOutcome, SemaError> {
@@ -1754,6 +2336,10 @@ pub(super) fn run_tool_loop(
     let mut hit_max_turns = false;
     let mut continuations: usize = 0;
     let mut round: usize = 0;
+    let mut context_tracker = crate::context::ContextTracker::default();
+    let mut compactions: usize = 0;
+    let mut overflow_retries: usize = 0;
+    let mut compacted_this_round = false;
     // Bound runaway error loops: if the model keeps issuing failing tool calls
     // and never recovers, abort rather than burning every round. Reset on any
     // successful tool call.
@@ -1761,13 +2347,58 @@ pub(super) fn run_tool_loop(
     let mut consecutive_errors: usize = 0;
 
     while round < max_rounds {
+        let (provider_name, effective_model) = resolve_effective_model_and_provider(&model);
+        let input_window = resolve_input_window(
+            &provider_name,
+            &effective_model,
+            context_cfg.context_window,
+            context_cfg.num_ctx,
+        );
+        let estimated =
+            context_tracker.estimate_context_tokens(system.as_deref(), tool_schemas, &messages);
+
+        if context_cfg.compaction_enabled && !compacted_this_round {
+            if let Some(threshold) =
+                proactive_compact_threshold(input_window, context_cfg.compact_at)
+            {
+                if estimated >= threshold {
+                    if let Some(cut) = crate::context::find_cut_point(
+                        &messages,
+                        context_cfg.keep_recent_tokens,
+                        false,
+                    ) {
+                        compact_messages_sync(
+                            ctx,
+                            &mut messages,
+                            &mut context_tracker,
+                            CompactReason::Proactive,
+                            &cut,
+                            estimated,
+                            &model,
+                            system.as_deref(),
+                            tool_schemas,
+                            input_window,
+                            timeout_ms,
+                            context_cfg.num_ctx,
+                            on_compact,
+                        )?;
+                        compactions += 1;
+                        compacted_this_round = true;
+                        continue;
+                    }
+                }
+            }
+        }
+
         let mut request = ChatRequest::new(model.clone(), messages.clone());
-        request.max_tokens = max_tokens;
+        request.max_tokens = crate::context::fit_output_tokens(max_tokens, estimated, input_window);
         request.temperature = temperature;
         request.system = system.clone();
         request.reasoning_effort = reasoning_effort.clone();
         request.timeout_ms = timeout_ms;
+        request.num_ctx = context_cfg.num_ctx;
         request.tools = tool_schemas.to_vec();
+        let sent_msg_count = messages.len();
 
         // Stream the assistant text live when the caller supplied :on-text;
         // otherwise take the plain (cache-eligible) path. Tool-call handling and
@@ -1779,6 +2410,35 @@ pub(super) fn run_tool_loop(
         let completion = match completion {
             Ok(c) => c,
             Err(e) => {
+                if context_cfg.compaction_enabled
+                    && overflow_retries < crate::context::MAX_OVERFLOW_RETRIES
+                    && crate::context::is_context_overflow_error(&e.to_string())
+                {
+                    if let Some(cut) = crate::context::find_cut_point(
+                        &messages,
+                        context_cfg.keep_recent_tokens,
+                        true,
+                    ) {
+                        overflow_retries += 1;
+                        compact_messages_sync(
+                            ctx,
+                            &mut messages,
+                            &mut context_tracker,
+                            CompactReason::Overflow,
+                            &cut,
+                            estimated,
+                            &model,
+                            system.as_deref(),
+                            tool_schemas,
+                            input_window,
+                            timeout_ms,
+                            context_cfg.num_ctx,
+                            on_compact,
+                        )?;
+                        compactions += 1;
+                        continue;
+                    }
+                }
                 _agent_span.record_error("provider_error", &e.to_string());
                 return Err(e);
             }
@@ -1790,6 +2450,38 @@ pub(super) fn run_tool_loop(
                 return Err(e);
             }
         };
+        if context_cfg.compaction_enabled
+            && overflow_retries < crate::context::MAX_OVERFLOW_RETRIES
+            && crate::context::is_silent_context_overflow(&provider_name, &response, input_window)
+        {
+            if let Some(cut) =
+                crate::context::find_cut_point(&messages, context_cfg.keep_recent_tokens, true)
+            {
+                overflow_retries += 1;
+                let measured = crate::context::total_input_tokens(&provider_name, &response.usage);
+                compact_messages_sync(
+                    ctx,
+                    &mut messages,
+                    &mut context_tracker,
+                    CompactReason::Overflow,
+                    &cut,
+                    measured,
+                    &model,
+                    system.as_deref(),
+                    tool_schemas,
+                    input_window,
+                    timeout_ms,
+                    context_cfg.num_ctx,
+                    on_compact,
+                )?;
+                compactions += 1;
+                continue;
+            }
+        }
+        context_tracker.record_usage(&provider_name, &response.usage, sent_msg_count);
+        overflow_retries = 0;
+        compacted_this_round = false;
+
         let truncated = crate::types::is_max_tokens_stop(response.stop_reason.as_deref());
         last_stop_reason = response.stop_reason.clone();
 
@@ -1811,6 +2503,7 @@ pub(super) fn run_tool_loop(
                             content: last_content,
                             messages,
                             stop_reason: normalize_stop_reason(last_stop_reason.as_deref(), false),
+                            compactions,
                         });
                     }
                     sema_core::OnMaxTokens::Error => {
@@ -1835,6 +2528,7 @@ pub(super) fn run_tool_loop(
                             content: last_content,
                             messages,
                             stop_reason: normalize_stop_reason(last_stop_reason.as_deref(), false),
+                            compactions,
                         });
                     }
                 }
@@ -1853,6 +2547,7 @@ pub(super) fn run_tool_loop(
                 content: last_content,
                 messages,
                 stop_reason: normalize_stop_reason(last_stop_reason.as_deref(), false),
+                compactions,
             });
         }
 
@@ -1978,10 +2673,12 @@ pub(super) fn run_tool_loop(
 
             // Correlated tool result — keyed by the call id and tool name — rather
             // than free-form user text, so every provider can match it to the call.
+            let bounded =
+                crate::context::truncate_tool_result(&result, context_cfg.tool_result_bounds);
             messages.push(ChatMessage::tool_result(
                 tc.id.clone(),
                 tc.name.clone(),
-                result,
+                bounded,
             ));
 
             if consecutive_errors >= MAX_CONSECUTIVE_TOOL_ERRORS {
@@ -2013,6 +2710,7 @@ pub(super) fn run_tool_loop(
         content: last_content,
         messages,
         stop_reason: normalize_stop_reason(last_stop_reason.as_deref(), hit_max_turns),
+        compactions,
     })
 }
 
@@ -2415,6 +3113,9 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
         let on_text = opts
             .as_ref()
             .and_then(|o| o.get(&Value::keyword("on-text")).cloned());
+        let on_compact = opts
+            .as_ref()
+            .and_then(|o| o.get(&Value::keyword("on-compact")).cloned());
 
         let resolved = resolve_agent_run_overrides(&agent, opts.as_deref())?;
 
@@ -2529,18 +3230,21 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
             resolved.reasoning_effort,
             resolved.timeout_ms,
             resolved.on_max_tokens,
+            resolved.context_cfg,
             &agent.tools,
             &tool_schemas,
             resolved.max_rounds,
             on_tool_call.as_ref(),
             authorize_tool_call.as_ref(),
             on_text.as_ref(),
+            on_compact.as_ref(),
             Some(&agent.name),
             conv_scope,
         )?;
         let result = outcome.content;
         let final_messages = outcome.messages;
         let stop_reason = outcome.stop_reason;
+        let compactions = outcome.compactions;
 
         // ── :memory post-run: append new turns back into the memory thread ────
         // Append turns from pre_user_count onward (user turn + new assistant turns).
@@ -2592,6 +3296,10 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
                 agent_usage_value(&_usage_scope.usage()),
             );
             map.insert(Value::keyword("stop-reason"), Value::keyword(&stop_reason));
+            map.insert(
+                Value::keyword("compactions"),
+                Value::int(compactions as i64),
+            );
             Ok(Value::map(map))
         } else {
             // 2-arg form: return string (backward compat)
@@ -2633,6 +3341,54 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox) {
     register_runtime_fn_ctx(env, "__agent-exec-tools", |ctx, args| {
         let token = agent_token_arg(args, "__agent-exec-tools")?;
         agent_exec_tools(ctx, token)
+    });
+    fn error_value_text(val: &Value) -> String {
+        if let Some(map) = val.as_map_rc() {
+            if let Some(msg) = map.get(&Value::keyword("message")).and_then(|v| v.as_str()) {
+                return msg.to_string();
+            }
+        }
+        val.as_str()
+            .map(str::to_string)
+            .unwrap_or_else(|| val.to_string())
+    }
+
+    register_fn_ctx(env, "__agent-handle-error", |_ctx, args| {
+        if args.len() != 2 {
+            return Err(SemaError::arity("__agent-handle-error", "2", args.len()));
+        }
+        let token = agent_token_arg(&args[..1], "__agent-handle-error")?;
+        let err_text = error_value_text(&args[1]);
+        agent_handle_error(token, &err_text)
+    });
+    register_runtime_fn_ctx(env, "__agent-compact-step", |_ctx, args| {
+        if args.len() != 3 {
+            return Err(SemaError::arity("__agent-compact-step", "3", args.len()));
+        }
+        let token = agent_token_arg(&args[..1], "__agent-compact-step")?;
+        let strategy = args[1]
+            .as_keyword()
+            .or_else(|| args[1].as_str().map(str::to_string))
+            .ok_or_else(|| SemaError::type_error("keyword or string", args[1].type_name()))?;
+        let attempt = args[2]
+            .as_int()
+            .filter(|&n| n >= 0)
+            .ok_or_else(|| SemaError::type_error("non-negative integer", args[2].type_name()))?
+            as usize;
+        agent_compact_step(token, &strategy, attempt)
+    });
+    register_fn(env, "__agent-compact-retryable?", |args| {
+        if args.len() != 1 {
+            return Err(SemaError::arity(
+                "__agent-compact-retryable?",
+                "1",
+                args.len(),
+            ));
+        }
+        let err_text = error_value_text(&args[0]);
+        Ok(Value::bool(crate::context::is_compaction_retryable_error(
+            &err_text,
+        )))
     });
     register_fn_ctx(env, "__agent-finish", |_ctx, args| {
         // `(__agent-finish token)` on the normal-done path; `(__agent-finish token

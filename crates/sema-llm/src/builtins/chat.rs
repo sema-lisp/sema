@@ -135,17 +135,20 @@ pub(super) fn complete_with_prompt(
     let mut model = String::new();
     let mut max_tokens = None;
     let mut temperature = None;
+    let mut num_ctx = None;
 
     if let Some(opts) = opts.and_then(|v| v.as_map_rc()) {
         model = opts.opt_str("model").unwrap_or_default();
         max_tokens = parse_opt_max_tokens(&opts)?.flatten();
         temperature = opts.opt_f64("temperature");
+        num_ctx = parse_opt_positive_u32(&opts, "num-ctx")?.flatten();
     }
 
     let mut request = ChatRequest::new(model, messages);
     request.max_tokens = max_tokens;
     request.temperature = temperature;
     request.timeout_ms = opt_timeout_ms(opts);
+    request.num_ctx = num_ctx;
 
     // Per-call observability tags/metadata (read inside do_complete's span).
     let _tele = install_call_telemetry(opts.and_then(|v| v.as_map_rc()).as_ref());
@@ -655,6 +658,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
         let mut temperature = None;
         let mut system = None;
         let mut reasoning_effort = None;
+        let mut num_ctx = None;
         let mut conv_scope = ConvScope::default();
 
         if let Some(opts_val) = args.get(1) {
@@ -665,6 +669,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
                 temperature = opts.opt_f64("temperature");
                 system = opts.opt_str("system");
                 reasoning_effort = opts.opt_name("reasoning-effort");
+                num_ctx = parse_opt_positive_u32(&opts, "num-ctx")?.flatten();
             }
         }
 
@@ -682,6 +687,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
         request.system = system;
         request.reasoning_effort = reasoning_effort;
         request.timeout_ms = opt_timeout_ms(args.get(1));
+        request.num_ctx = num_ctx;
 
         // In any runtime quantum, including root-main, the completion driver calls
         // Sema-defined providers structurally on the VM and suspends each native
@@ -730,11 +736,18 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
             let mut temperature = None;
             let mut system = None;
             let mut reasoning_effort = None;
+            let mut num_ctx = None;
             let mut tools: Vec<Value> = Vec::new();
             let mut tool_mode = "auto".to_string();
             let mut max_tool_rounds = 10usize;
             let mut on_tool_call: Option<Value> = None;
             let mut conv_scope = ConvScope::default();
+            let mut tool_result_bounds = crate::context::ToolResultBounds::default();
+            let mut compaction_enabled = true;
+            let mut context_window = None;
+            let mut compact_at = None;
+            let mut keep_recent_tokens = crate::context::DEFAULT_KEEP_RECENT_TOKENS;
+            let mut on_compact: Option<Value> = None;
 
             if let Some(opts_val) = args.get(1) {
                 if let Some(opts) = opts_val.as_map_rc() {
@@ -744,6 +757,23 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
                     temperature = opts.opt_f64("temperature");
                     system = opts.opt_str("system");
                     reasoning_effort = opts.opt_name("reasoning-effort");
+                    num_ctx = parse_opt_positive_u32(&opts, "num-ctx")?.flatten();
+                    if let Some(b) = parse_opt_bound(&opts, "max-tool-result-bytes")? {
+                        tool_result_bounds.max_bytes = b;
+                    }
+                    if let Some(l) = parse_opt_bound(&opts, "max-tool-result-lines")? {
+                        tool_result_bounds.max_lines = l;
+                    }
+                    if let Some(c) = parse_opt_compaction(&opts)? {
+                        compaction_enabled = c;
+                    }
+                    context_window = parse_opt_positive_u32(&opts, "context-window")?.flatten();
+                    compact_at = parse_opt_positive_u32(&opts, "compact-at")?.flatten();
+                    if let Some(k) = parse_opt_positive_u32(&opts, "keep-recent-tokens")?.flatten()
+                    {
+                        keep_recent_tokens = k;
+                    }
+                    on_compact = opts.get(&Value::keyword("on-compact")).cloned();
                     // A per-tool-call callback (the workflow `agent` macro passes one to
                     // journal each genuine tool call as an `agent.tool_call` event).
                     on_tool_call = opts.get(&Value::keyword("on-tool-call")).cloned();
@@ -777,6 +807,7 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
                 request.system = system;
                 request.reasoning_effort = reasoning_effort;
                 request.timeout_ms = timeout_ms;
+                request.num_ctx = num_ctx;
                 let _conv = conv_scope.open();
 
                 // Native provider work in root-main and spawned tasks suspends on
@@ -800,15 +831,15 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
                     )
                     .with_hint("call llm/chat so provider, observer, and tool callbacks can suspend cooperatively"));
                 }
-                // Chat with tool execution loop, synchronously — `run_tool_loop` is a
-                // Rust `for` over rounds that blocks the VM thread per round. Reached
-                // from top level (this IS "the" tool loop there) and, in principle,
-                // from async context too, but the prelude dispatcher never routes an
-                // async call with a configured tool loop here: `__chat-begin` returns
-                // a token (not nil) whenever `tools`/`tool-mode` would take this
-                // branch, so the dispatcher drives `__agent-step`/`__agent-exec-tools`
-                // instead (see the `llm/chat` prelude entry, sema-eval/prelude.rs).
                 let tool_schemas = build_tool_schemas(&tools)?;
+                let context_cfg = AgentContextConfig {
+                    tool_result_bounds,
+                    compaction_enabled,
+                    context_window,
+                    compact_at,
+                    keep_recent_tokens,
+                    num_ctx,
+                };
                 let outcome = run_tool_loop(
                     ctx,
                     messages,
@@ -819,12 +850,14 @@ pub(super) fn register(env: &Env, sandbox: &sema_core::Sandbox, unrestricted: bo
                     reasoning_effort,
                     timeout_ms,
                     sema_core::OnMaxTokens::Return,
+                    context_cfg,
                     &tools,
                     &tool_schemas,
                     max_tool_rounds,
                     on_tool_call.as_ref(),
                     None, // authorize_tool_call: llm/chat has no per-call authorization hook
                     None, // on_text: llm/chat doesn't stream
+                    on_compact.as_ref(),
                     None, // agent_name
                     conv_scope,
                 )?;

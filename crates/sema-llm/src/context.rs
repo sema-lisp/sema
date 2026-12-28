@@ -703,8 +703,9 @@ fn format_flat_entry(msg: &ChatMessage, level: ShrinkLevel) -> Option<String> {
 }
 
 /// Serialize `messages` into a flat text transcript bounded by `max_chars`.
-/// Oldest entries are dropped first when the transcript exceeds `max_chars`,
-/// never dropping the newest entry (which is truncated head+tail if needed).
+/// Preserves the opening entry (`entries[0]`, the original user goal or prior
+/// checkpoint) and the newest entry (`entries[last]`), dropping middle entries
+/// oldest-first when the transcript exceeds `max_chars`.
 pub fn serialize_flat_transcript(
     messages: &[ChatMessage],
     level: ShrinkLevel,
@@ -717,23 +718,55 @@ pub fn serialize_flat_transcript(
     if entries.is_empty() {
         return String::new();
     }
+    if entries.len() == 1 {
+        let only = &entries[0];
+        if only.len() <= max_chars {
+            return only.clone();
+        }
+        return truncate_tool_result(
+            only,
+            ToolResultBounds {
+                max_bytes: Some(max_chars.max(256)),
+                max_lines: None,
+            },
+        );
+    }
 
+    // Reserve budget for the opening entry (user goal or prior checkpoint) so a
+    // single oversized tool result at the tail can never erase the user's task.
+    let first_cap = (max_chars / 4).max(64.min(max_chars));
+    let first_entry = if entries[0].len() <= first_cap {
+        entries[0].clone()
+    } else {
+        truncate_tool_result(
+            &entries[0],
+            ToolResultBounds {
+                max_bytes: Some(first_cap),
+                max_lines: None,
+            },
+        )
+    };
+    let tail_budget = max_chars
+        .saturating_sub(first_entry.len().saturating_add(2))
+        .max(64);
+
+    let tail = &entries[1..];
     let mut kept_rev: Vec<String> = Vec::new();
     let mut used = 0usize;
     let mut dropped = 0usize;
 
-    for (idx, entry) in entries.iter().enumerate().rev() {
-        let is_newest = idx == entries.len() - 1;
+    for (idx, entry) in tail.iter().enumerate().rev() {
+        let is_newest = idx == tail.len() - 1;
         let sep = if kept_rev.is_empty() { 0 } else { 2 };
-        if used + sep + entry.len() <= max_chars {
+        if used + sep + entry.len() <= tail_budget {
             used += sep + entry.len();
             kept_rev.push(entry.clone());
         } else if is_newest {
-            // Never drop the newest entry: bound it to fit `max_chars`.
+            // Never drop the newest entry: bound it to fit `tail_budget`.
             let clipped = truncate_tool_result(
                 entry,
                 ToolResultBounds {
-                    max_bytes: Some(max_chars.max(256)),
+                    max_bytes: Some(tail_budget),
                     max_lines: None,
                 },
             );
@@ -745,13 +778,13 @@ pub fn serialize_flat_transcript(
     }
 
     kept_rev.reverse();
+    let tail_text = kept_rev.join("\n\n");
     if dropped > 0 {
         format!(
-            "[... {dropped} earlier entries omitted to fit compaction budget ...]\n\n{}",
-            kept_rev.join("\n\n")
+            "{first_entry}\n\n[... {dropped} earlier entries omitted to fit compaction budget ...]\n\n{tail_text}"
         )
     } else {
-        kept_rev.join("\n\n")
+        format!("{first_entry}\n\n{tail_text}")
     }
 }
 
@@ -1056,6 +1089,26 @@ mod tests {
         let tight = serialize_flat_transcript(&msgs, ShrinkLevel::Full, 300);
         assert!(tight.contains("newest critical task"));
         assert!(tight.contains("earlier entries omitted"));
+
+        // A giant newest tool result must NOT erase the opening user request.
+        let giant_tail = vec![
+            ChatMessage::new("user", "Quote the exact END_AUDIT_MARKER from the bundle."),
+            ChatMessage::assistant_with_tool_calls("", vec![tc("c1", "read-bundle")]),
+            ChatMessage::tool_result(
+                "c1",
+                "read-bundle",
+                format!("{} END_AUDIT_MARKER=OK_9942", "x".repeat(50_000)),
+            ),
+        ];
+        let bounded = serialize_flat_transcript(&giant_tail, ShrinkLevel::Full, 4_000);
+        assert!(
+            bounded.contains("Quote the exact END_AUDIT_MARKER"),
+            "opening user goal must survive giant newest tool result"
+        );
+        assert!(
+            bounded.contains("END_AUDIT_MARKER=OK_9942"),
+            "tail of newest tool result must survive head+tail clipping"
+        );
     }
 
     #[test]

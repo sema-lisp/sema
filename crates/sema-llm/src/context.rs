@@ -29,6 +29,10 @@ pub const MAX_OVERFLOW_RETRIES: usize = 2;
 /// Marker prefix identifying a compacted checkpoint message at the front of history.
 pub const COMPACTION_MARKER_PREFIX: &str = "[Compacted conversation summary]";
 
+/// Synthetic assistant acknowledgement inserted after a checkpoint when the first
+/// kept message has `role == "user"` so strict user/assistant alternation holds.
+const COMPACTION_ACK_TEXT: &str = "Understood. Continuing with the task using this checkpoint.";
+
 /// Progressive budget ratios used by flat-text compaction fallback when the
 /// live-prefix summary or an earlier flat summary exceeds the context window.
 pub const SHRINK_RATIOS: [f64; 4] = [0.85, 0.70, 0.50, 0.35];
@@ -406,74 +410,110 @@ pub struct CutDecision {
 /// Find the cut point separating messages to compact (`..cut_index`) from recent
 /// messages to keep verbatim (`cut_index..`).
 ///
-/// Valid cut points are ONLY `user` or `assistant` messages at index `i > 0`
-/// (never `role == "tool"`). Cutting at `assistant(tool_calls)` keeps all its
-/// following `tool` results together so tool-call correlation is never broken.
+/// Valid interior cut points are ONLY `user` or `assistant` messages past any
+/// existing leading checkpoint (never `role == "tool"`). Cutting at
+/// `assistant(tool_calls)` keeps all its following `tool` results together so
+/// tool-call correlation is never broken.
 ///
-/// When `force` is `false` (proactive compaction), picks the newest valid cut
-/// point whose kept suffix meets `keep_recent_tokens` (falling back to the earliest
-/// valid cut point if none crosses `keep_recent_tokens` only when `force` is `true`).
+/// Every compaction must drop a meaningful portion (>= 20% of estimated chars)
+/// of history. When no interior cut can do so (for example a single oversized
+/// tool-result turn or a single giant user message), escalates to full-history
+/// compaction (`cut_index == messages.len()`).
 pub fn find_cut_point(
     messages: &[ChatMessage],
     keep_recent_tokens: u32,
     force: bool,
 ) -> Option<CutDecision> {
-    if messages.len() < 2 {
+    if messages.is_empty() || (!force && messages.len() < 2) {
         return None;
     }
 
-    // Valid cut indices i satisfy 1 <= i < messages.len() and messages[i].role != "tool".
-    let is_valid_cut = |i: usize| i > 0 && i < messages.len() && messages[i].role != "tool";
+    // Never cut right after an already-compacted checkpoint (plus its optional
+    // alternation ack), which would re-summarize the checkpoint alone and drop 0 turns.
+    let min_cut = if extract_prior_checkpoint(messages).is_some() {
+        if messages.get(1).is_some_and(|m| {
+            m.role == "assistant" && m.content.as_text() == Some(COMPACTION_ACK_TEXT)
+        }) {
+            3
+        } else {
+            2
+        }
+    } else {
+        1
+    };
+
+    // Valid interior cut indices satisfy min_cut <= i < messages.len() and role != "tool".
+    let is_valid_cut = |i: usize| i >= min_cut && i < messages.len() && messages[i].role != "tool";
+
+    let msg_chars: Vec<usize> = messages.iter().map(estimate_message_chars).collect();
+    let total_chars: usize = msg_chars.iter().sum();
+    let prefix_chars = |cut: usize| -> usize { msg_chars[..cut].iter().sum() };
+    let drops_enough = |cut: usize| -> bool {
+        total_chars == 0 || prefix_chars(cut).saturating_mul(5) >= total_chars
+    };
 
     let mut accumulated: u32 = 0;
     let mut chosen: Option<usize> = None;
 
-    for i in (1..messages.len()).rev() {
-        accumulated = accumulated.saturating_add(estimate_tokens_from_chars(
-            estimate_message_chars(&messages[i]),
-        ));
+    for i in (min_cut..messages.len()).rev() {
+        accumulated = accumulated.saturating_add(estimate_tokens_from_chars(msg_chars[i]));
         if is_valid_cut(i) && accumulated >= keep_recent_tokens {
             chosen = Some(i);
             break;
         }
     }
 
-    // If keeping `keep_recent_tokens` would leave nothing to summarize (e.g. a very
-    // small test window or reactive overflow on a single long turn), pick the latest
-    // valid cut point so compaction still drops as much prefix as possible while
-    // preserving at least the newest exchange.
-    let cut_index = match chosen {
-        Some(i) => i,
-        None if force => (1..messages.len()).rev().find(|&i| is_valid_cut(i))?,
+    // If keeping `keep_recent_tokens` leaves no interior cut, pick the latest valid
+    // interior cut (after trying half keep_recent in proactive mode).
+    let interior_cut = match chosen {
+        Some(i) => Some(i),
+        None if force => (min_cut..messages.len()).rev().find(|&i| is_valid_cut(i)),
         None => {
-            // Even in proactive mode, if the total conversation exceeded threshold
-            // while keep_recent_tokens > total (for example small context window
-            // with default 20K keep_recent), allow cutting at the latest valid cut
-            // point if there are at least 2 valid sections.
             let half_keep = keep_recent_tokens / 2;
             let mut acc2 = 0u32;
             let mut fallback = None;
-            for i in (1..messages.len()).rev() {
-                acc2 = acc2.saturating_add(estimate_tokens_from_chars(estimate_message_chars(
-                    &messages[i],
-                )));
+            for i in (min_cut..messages.len()).rev() {
+                acc2 = acc2.saturating_add(estimate_tokens_from_chars(msg_chars[i]));
                 if is_valid_cut(i) && acc2 >= half_keep {
                     fallback = Some(i);
                     break;
                 }
             }
-            fallback.or_else(|| (1..messages.len()).rev().find(|&i| is_valid_cut(i)))?
+            fallback.or_else(|| (min_cut..messages.len()).rev().find(|&i| is_valid_cut(i)))
         }
     };
 
-    let (is_split_turn, turn_start_index) = if messages[cut_index].role == "user" {
-        (false, None)
-    } else {
-        // Cutting inside a user turn at an assistant boundary: find the user message
-        // that opened this turn so the summary knows the active user goal.
-        let turn_start = (0..cut_index).rev().find(|&i| messages[i].role == "user");
-        (turn_start.is_some(), turn_start)
+    // Ensure the chosen interior cut drops a meaningful fraction (>= 20%) of history;
+    // otherwise advance to the earliest later valid cut that does.
+    let meaningful_interior = interior_cut.and_then(|cut| {
+        if drops_enough(cut) {
+            Some(cut)
+        } else {
+            ((cut + 1)..messages.len()).find(|&i| is_valid_cut(i) && drops_enough(i))
+        }
+    });
+
+    // When no interior cut can meaningfully shrink history (for example a single
+    // oversized tool-call turn or single giant user prompt), compact full history.
+    let cut_index = match meaningful_interior {
+        Some(i) => i,
+        None => {
+            if !force && messages.len() <= min_cut {
+                return None;
+            }
+            messages.len()
+        }
     };
+
+    let (is_split_turn, turn_start_index) =
+        if cut_index >= messages.len() || messages[cut_index].role == "user" {
+            (false, None)
+        } else {
+            // Cutting inside a user turn at an assistant boundary: find the user message
+            // that opened this turn so the summary knows the active user goal.
+            let turn_start = (0..cut_index).rev().find(|&i| messages[i].role == "user");
+            (turn_start.is_some(), turn_start)
+        };
 
     Some(CutDecision {
         cut_index,
@@ -764,15 +804,19 @@ pub fn apply_compaction(
     cut: &CutDecision,
     summary: &str,
 ) -> Vec<ChatMessage> {
-    let summary_text = format!("{COMPACTION_MARKER_PREFIX}\n\n{}", summary.trim());
+    let summary_text = if cut.cut_index >= messages.len() {
+        format!(
+            "{COMPACTION_MARKER_PREFIX}\n\n{}\n\nContinue the task above based on this checkpoint.",
+            summary.trim()
+        )
+    } else {
+        format!("{COMPACTION_MARKER_PREFIX}\n\n{}", summary.trim())
+    };
     let mut out = Vec::with_capacity(messages.len().saturating_sub(cut.cut_index) + 2);
     out.push(ChatMessage::new("user", summary_text));
     if let Some(next) = messages.get(cut.cut_index) {
         if next.role == "user" {
-            out.push(ChatMessage::new(
-                "assistant",
-                "Understood. Continuing with the task using this checkpoint.",
-            ));
+            out.push(ChatMessage::new("assistant", COMPACTION_ACK_TEXT));
         }
     }
     out.extend_from_slice(&messages[cut.cut_index..]);
@@ -1038,5 +1082,55 @@ mod tests {
         );
         // Unset stays None.
         assert_eq!(fit_output_tokens(None, 199_500, Some(200_000)), None);
+    }
+
+    #[test]
+    fn find_cut_point_skips_prior_checkpoint_noop_cut() {
+        // After an earlier compaction, messages[0] is already a checkpoint.
+        // Cutting at index 1 would re-summarize only the checkpoint (7 -> 7 no-op).
+        // Must advance past index 1 to index 4 so earlier tool turns are absorbed.
+        let msgs = vec![
+            ChatMessage::new(
+                "user",
+                format!("{COMPACTION_MARKER_PREFIX}\n\n## Objective\nAudit"),
+            ),
+            ChatMessage::assistant_with_tool_calls("", vec![tc("c5", "read"), tc("c6", "read")]),
+            ChatMessage::tool_result("c5", "read", "a".repeat(30_000)),
+            ChatMessage::tool_result("c6", "read", "b".repeat(40_000)),
+            ChatMessage::assistant_with_tool_calls("", vec![tc("c7", "read"), tc("c8", "read")]),
+            ChatMessage::tool_result("c7", "read", "c".repeat(4_000)),
+            ChatMessage::tool_result("c8", "read", "d".repeat(12_000)),
+        ];
+        let cut = find_cut_point(&msgs, 8_000, false).expect("valid cut past prior checkpoint");
+        assert_eq!(cut.cut_index, 4, "must skip no-op cut at index 1");
+        let compacted = apply_compaction(&msgs, &cut, "## Objective\nUpdated");
+        assert_eq!(compacted.len(), 4);
+        assert_eq!(compacted[1].role, "assistant");
+    }
+
+    #[test]
+    fn find_cut_point_escalates_to_full_history_when_newest_turn_dominates() {
+        // A single oversized tool turn (140 KB) after a tiny user prompt cannot be
+        // shrunk by cutting at index 1; compaction must summarize the full history.
+        let msgs = vec![
+            ChatMessage::new("user", "analyze bundle"),
+            ChatMessage::assistant_with_tool_calls("", vec![tc("c1", "read-bundle")]),
+            ChatMessage::tool_result("c1", "read-bundle", "x".repeat(140_000)),
+        ];
+        let cut = find_cut_point(&msgs, 4_000, true).expect("full-history cut");
+        assert_eq!(cut.cut_index, msgs.len());
+        let compacted = apply_compaction(&msgs, &cut, "## Objective\nAnalyzed bundle");
+        assert_eq!(compacted.len(), 1);
+        assert_eq!(compacted[0].role, "user");
+        assert!(compacted[0]
+            .content
+            .to_text()
+            .contains("Continue the task above based on this checkpoint."));
+
+        // Single giant user message also compacts when forced on overflow.
+        let giant_user = vec![ChatMessage::new("user", "y".repeat(200_000))];
+        let cut_single = find_cut_point(&giant_user, 4_000, true).expect("single-message cut");
+        assert_eq!(cut_single.cut_index, 1);
+        assert!(find_cut_point(&giant_user, 4_000, false).is_none());
     }
 }

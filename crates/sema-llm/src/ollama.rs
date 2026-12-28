@@ -480,7 +480,7 @@ mod tests {
             arguments_truncated: false,
         };
         assert_eq!(
-            resolve_ollama_stop_reason(Some("stop"), &[tc.clone()]),
+            resolve_ollama_stop_reason(Some("stop"), std::slice::from_ref(&tc)),
             "tool_use"
         );
         assert_eq!(resolve_ollama_stop_reason(Some("length"), &[tc]), "length");

@@ -2296,3 +2296,57 @@ fn agent_run_forwards_num_ctx_to_provider_request() {
     assert_eq!(reqs[0].num_ctx, Some(32_768));
     assert_eq!(reqs[1].num_ctx, Some(65_536));
 }
+
+#[test]
+fn agent_run_reactive_overflow_compacts_single_oversized_tool_turn() {
+    let fake = FakeProvider::builder("openai")
+        .model("gpt-4o-mini")
+        // Round 1: tool call returning one huge unbounded payload
+        .tool_call("c1", "huge-corpus", serde_json::json!({}))
+        // Round 2: overflows because the single tool turn itself exceeds 128K
+        .error(LlmError::Api {
+            status: 400,
+            message: "This model's maximum context length is 128000 tokens. However, your messages resulted in 143171 tokens.".into(),
+        })
+        // Reactive flat-text compaction summarizes the ENTIRE 3-message history (including the huge tool result)
+        .reply("## Objective\nSummarize corpus\n## Important Context\nMarker: OK_9942")
+        // Round 2 retry now sends a compact 1-message checkpoint and succeeds
+        .reply("Found OK_9942")
+        .build();
+    let src = r#"
+        (deftool huge-corpus "Return huge payload" {}
+          (lambda () (str (string/repeat "0123456789" 2500) " MARKER_OK_9942")))
+        (defagent bot {:model "gpt-4o-mini"
+                       :tools [huge-corpus]
+                       :max-tool-result-bytes nil
+                       :max-tool-result-lines nil
+                       :compact-at 300000
+                       :max-turns 4})
+        (let ((r (agent/run bot "inspect" {})))
+          (list (:response r) (:compactions r) (:stop-reason r)))
+    "#;
+    let (res, rec) = eval_with_fake(src, fake);
+    let val = res.expect("single oversized turn recovers on overflow");
+    let items = val.as_seq().unwrap();
+    assert_eq!(items[0].as_str(), Some("Found OK_9942"));
+    assert_eq!(items[1].as_int(), Some(1));
+    assert_eq!(items[2].as_keyword().as_deref(), Some("end-turn"));
+
+    let reqs = rec.requests();
+    assert_eq!(reqs.len(), 4);
+    // Request 2 (compaction) must have received the huge tool payload (not just the tiny user msg).
+    let compact_text = reqs[2].messages[0].content.to_text();
+    assert!(
+        compact_text.contains("MARKER_OK_9942"),
+        "full-history compaction must include the oversized tool result"
+    );
+    // Request 3 (retry) must be a compact 1-message checkpoint, NOT the 25 KB tool output.
+    assert_eq!(reqs[3].messages.len(), 1);
+    let retry_text = reqs[3].messages[0].content.to_text();
+    assert!(retry_text.starts_with(sema_llm::context::COMPACTION_MARKER_PREFIX));
+    assert!(
+        retry_text.len() < 1_000,
+        "retry must actually be smaller, got {}",
+        retry_text.len()
+    );
+}

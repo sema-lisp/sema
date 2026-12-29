@@ -201,9 +201,11 @@ fn apply_vm_resume(vm: &mut VM, resume: VmResume) {
 /// (see `docs/plans/evidence/unified-cooperative-runtime/task-06-context-matrix.md`
 /// for why workflow/MCP context is NOT in this table).
 struct ScopeSeam {
-    /// Capture the submitter/spawner's live scope (cloning the relevant
-    /// `Rc`/values) to seed a root or freshly-spawned child task.
-    capture: fn() -> Box<dyn std::any::Any>,
+    /// Capture the submitter's ambient scope to seed a newly submitted root task.
+    capture_root: fn() -> Box<dyn std::any::Any>,
+    /// Capture the spawner's live scope (cloning the relevant `Rc`/values) to
+    /// seed a freshly-spawned child task.
+    capture_spawn: fn() -> Box<dyn std::any::Any>,
     /// Take the current thread-local scope out (leaving it empty/default), returning
     /// the task's step-modified scope to carry across a suspension.
     take: fn() -> Box<dyn std::any::Any>,
@@ -219,36 +221,46 @@ struct ScopeSeam {
     /// empty, without taking or boxing it? Used alongside
     /// [`Self::captured_is_empty`] — see [`TaskScopeSwap::install`].
     ambient_is_empty: fn() -> bool,
+    /// Optional settlement publisher called only when a root main task settles.
+    /// Applies top-level imperative mutations recorded by the root back to
+    /// ambient thread-locals so subsequent roots inherit them.
+    publish_root: Option<fn(&mut Box<dyn std::any::Any>)>,
 }
 
 /// The per-task dynamic scopes swapped around every quantum, in a fixed order. Each
-/// entry's three seams reach a type-erased `sema-llm` / `sema-otel` thread-local; the
+/// entry's callbacks reach a type-erased `sema-llm` / `sema-otel` thread-local; the
 /// registrations are installed at interpreter startup and no-op (empty box) until then.
 const TASK_SCOPE_SEAMS: [ScopeSeam; 3] = [
     // LLM dynamic scope (cache/call snapshots + shared budget/cassette state).
     ScopeSeam {
-        capture: sema_core::current_llm_scope_boxed,
+        capture_root: sema_core::current_llm_root_scope_boxed,
+        capture_spawn: sema_core::current_llm_scope_boxed,
         take: sema_core::take_task_llm_scope,
         install: sema_core::install_task_llm_scope,
         captured_is_empty: sema_core::llm_scope_captured_is_empty,
         ambient_is_empty: sema_core::llm_scope_ambient_is_empty,
+        publish_root: Some(sema_core::publish_root_llm_scope),
     },
     // OTel context (span stack + conversation/session/user ids). Capture seeds an
     // EMPTY span stack (ids only) so the child parents to its own trace root.
     ScopeSeam {
-        capture: sema_core::current_conversation_scope_boxed,
+        capture_root: sema_core::current_conversation_scope_boxed,
+        capture_spawn: sema_core::current_conversation_scope_boxed,
         take: sema_core::take_task_otel,
         install: sema_core::install_task_otel,
         captured_is_empty: sema_core::otel_captured_is_empty,
         ambient_is_empty: sema_core::otel_ambient_is_empty,
+        publish_root: None,
     },
     // Leaf-usage accumulator scope (per-`workflow/step` LLM usage attribution).
     ScopeSeam {
-        capture: sema_core::current_usage_scope_boxed,
+        capture_root: sema_core::current_usage_scope_boxed,
+        capture_spawn: sema_core::current_usage_scope_boxed,
         take: sema_core::take_task_usage_scope,
         install: sema_core::install_task_usage_scope,
         captured_is_empty: sema_core::usage_scope_captured_is_empty,
         ambient_is_empty: sema_core::usage_scope_ambient_is_empty,
+        publish_root: None,
     },
 ];
 
@@ -263,13 +275,33 @@ pub(super) struct TaskScopes {
 }
 
 impl TaskScopes {
-    /// Snapshot the live thread-local scopes when a host submits a root or a task
-    /// spawns a child. Root capture gives every seam an owned empty slot even when
-    /// the submitter is unscoped, allowing the exit fast path to reclaim a scope
-    /// that the root opens and suspends inside its first quantum.
-    pub(super) fn capture_current() -> Self {
+    /// Snapshot the ambient thread-local scopes when a host submits a root.
+    /// Root capture gives every entry an owned slot even when the submitter is
+    /// unscoped, allowing the exit fast path to reclaim a scope that the root
+    /// opens and suspends inside its first quantum.
+    pub(super) fn capture_for_root() -> Self {
         Self {
-            captured: std::array::from_fn(|i| Some((TASK_SCOPE_SEAMS[i].capture)())),
+            captured: std::array::from_fn(|i| Some((TASK_SCOPE_SEAMS[i].capture_root)())),
+        }
+    }
+
+    /// Snapshot the live thread-local scopes when a task spawns a child.
+    pub(super) fn capture_for_spawn() -> Self {
+        Self {
+            captured: std::array::from_fn(|i| Some((TASK_SCOPE_SEAMS[i].capture_spawn)())),
+        }
+    }
+
+    /// Publish top-level imperative mutations from a settled root main task
+    /// back to ambient thread-locals. Must run before the task is dropped so
+    /// shared handles (such as a loaded cassette) remain live across the
+    /// transfer to ambient state.
+    pub(super) fn publish_root(&mut self) {
+        for (i, seam) in TASK_SCOPE_SEAMS.iter().enumerate() {
+            if let (Some(publish), Some(captured)) = (seam.publish_root, self.captured[i].as_mut())
+            {
+                publish(captured);
+            }
         }
     }
 }
@@ -345,6 +377,7 @@ impl TaskScopeSwap {
             }
             displaced[i] = task.scopes.captured[i].take().map(seam.install);
         }
+        sema_core::enter_task_scope();
         Self {
             displaced,
             skipped,
@@ -370,6 +403,7 @@ impl TaskScopeSwap {
                 let _ = (seam.install)(prev);
             }
         }
+        sema_core::leave_task_scope();
     }
 
     /// For a seam whose swap was skipped: if the quantum left the thread-local
@@ -412,6 +446,7 @@ impl Drop for TaskScopeSwap {
                 let _ = (seam.install)(prev);
             }
         }
+        sema_core::leave_task_scope();
     }
 }
 
@@ -4779,7 +4814,7 @@ impl Runtime {
                     // `workflow/step` opened so the fan-out's LLM usage attributes to
                     // the spawning step. Each scope rides the task and is swapped per
                     // quantum, not the (already restored) global.
-                    scopes: TaskScopes::capture_current(),
+                    scopes: TaskScopes::capture_for_spawn(),
                 },
             );
             state.task_promises.insert(child, promise);
@@ -4981,6 +5016,7 @@ impl Runtime {
                 "root task dynamic context must carry publication authority"
             );
         }
+        task.scopes.publish_root();
         drop(task);
         Ok(())
     }
@@ -7454,7 +7490,12 @@ mod scope_swap_tests {
         ACTIVE_USAGE.with(|a| a.set(0));
 
         let mut task = make_empty_task();
+        assert!(!sema_core::in_task_scope());
         let mut swap = TaskScopeSwap::install(&mut task);
+        assert!(
+            sema_core::in_task_scope(),
+            "in_task_scope must stay true even when the empty-scope fast path skips swaps"
+        );
         // Both non-LLM seams took the fast path; nothing was displaced.
         assert!(swap.skipped[1], "otel seam should take the fast path");
         assert!(swap.skipped[2], "usage seam should take the fast path");
@@ -7469,6 +7510,7 @@ mod scope_swap_tests {
         ACTIVE_USAGE.with(|u| assert_eq!(u.get(), 0));
 
         swap.restore(&mut task);
+        assert!(!sema_core::in_task_scope());
         STACK.with(|s| assert!(s.borrow().is_empty()));
         ACTIVE_USAGE.with(|u| assert_eq!(u.get(), 0));
         assert!(task.scopes.captured[1].is_some());
@@ -7556,6 +7598,7 @@ mod scope_swap_tests {
         let mut task = make_empty_task();
         {
             let swap = TaskScopeSwap::install(&mut task);
+            assert!(sema_core::in_task_scope());
             assert!(swap.skipped[1] && swap.skipped[2]);
             STACK.with(|s| s.borrow_mut().push(7));
             ACTIVE_USAGE.with(|a| a.set(9));
@@ -7563,6 +7606,7 @@ mod scope_swap_tests {
             // faulting task's own scope is discarded either way, but the
             // thread-local must not leak the opened span/usage to the next task.
         }
+        assert!(!sema_core::in_task_scope());
         STACK.with(|s| assert!(s.borrow().is_empty()));
         ACTIVE_USAGE.with(|u| assert_eq!(u.get(), 0));
     }

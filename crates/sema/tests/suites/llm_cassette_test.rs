@@ -354,3 +354,361 @@ fn replay_with_cache_enabled_needs_no_configured_provider() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+#[test]
+fn cassette_load_persists_across_separate_evaluations_and_saves_durably() {
+    let path = tape_path("multi-eval-persist");
+    let _ = std::fs::remove_file(&path);
+
+    let fake = FakeProvider::builder("fake")
+        .model("m")
+        .reply("first answer")
+        .reply("live after eject")
+        .build();
+    let recorder = fake.recorder();
+    let interp = Interpreter::new();
+    reset_runtime_state();
+    register_test_provider(Box::new(fake));
+
+    // Eval 1: load cassette in :auto mode.
+    interp
+        .eval_str_compiled(&format!(
+            r#"(llm/cassette-load "{}" {{:mode :auto}})"#,
+            sema_path(&path)
+        ))
+        .expect("eval 1 loads cassette");
+
+    // Eval 2: separate evaluation records through the loaded cassette.
+    let ans = interp
+        .eval_str_compiled(r#"(llm/complete "prompt 1" {:model "m"})"#)
+        .expect("eval 2 completes through loaded cassette");
+    assert_eq!(ans.as_str(), Some("first answer"));
+    assert_eq!(recorder.call_count(), 1);
+
+    // Eval 3: separate evaluation flushes durably before returning #t.
+    let saved = interp
+        .eval_str_compiled("(llm/cassette-save)")
+        .expect("eval 3 saves cassette");
+    assert_eq!(saved, sema_core::Value::bool(true));
+    let on_disk =
+        std::fs::read_to_string(&path).expect("tape file must already be written on disk");
+    assert!(
+        on_disk.contains("first answer"),
+        "expected durable recording on disk, got: {on_disk}"
+    );
+
+    // Eval 4: eject removes the cassette for subsequent evaluations.
+    let ejected = interp
+        .eval_str_compiled("(llm/cassette-eject)")
+        .expect("eval 4 ejects cassette");
+    assert_eq!(ejected, sema_core::Value::bool(true));
+
+    // Eval 5: no cassette active after eject.
+    let saved_after = interp
+        .eval_str_compiled("(llm/cassette-save)")
+        .expect("eval 5 sees no active cassette");
+    assert_eq!(saved_after, sema_core::Value::bool(false));
+    let after_eject = interp
+        .eval_str_compiled(r#"(llm/complete "prompt 1" {:model "m"})"#)
+        .expect("eval 5 hits live provider after eject");
+    assert_eq!(after_eject.as_str(), Some("live after eject"));
+    assert_eq!(recorder.call_count(), 2);
+
+    // Replay across separate evaluations in a fresh interpreter with no live provider.
+    let replay_interp = Interpreter::new();
+    reset_runtime_state();
+    register_test_provider(Box::new(
+        FakeProvider::builder("fake")
+            .model("m")
+            .error(sema_llm::types::LlmError::Api {
+                status: 500,
+                message: "provider must not be called on multi-eval replay".into(),
+            })
+            .build(),
+    ));
+    replay_interp
+        .eval_str_compiled(&format!(
+            r#"(llm/cassette-load "{}" {{:mode :replay}})"#,
+            sema_path(&path)
+        ))
+        .expect("replay eval 1 loads cassette");
+    let replayed = replay_interp
+        .eval_str_compiled(r#"(llm/complete "prompt 1" {:model "m"})"#)
+        .expect("replay eval 2 serves from loaded cassette");
+    assert_eq!(replayed.as_str(), Some("first answer"));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn cassette_eject_clears_ambient_baseline_for_later_evaluations() {
+    let path = tape_path("eject-ambient-baseline");
+    let _ = std::fs::remove_file(&path);
+
+    let interp = Interpreter::new();
+    reset_runtime_state();
+    sema_llm::builtins::install_cassette(sema_llm::cassette::Cassette::load(
+        path.clone(),
+        sema_llm::cassette::CassetteMode::Auto,
+    ));
+
+    assert_eq!(
+        interp.eval_str_compiled("(llm/cassette-save)").unwrap(),
+        sema_core::Value::bool(true)
+    );
+    assert_eq!(
+        interp.eval_str_compiled("(llm/cassette-eject)").unwrap(),
+        sema_core::Value::bool(true)
+    );
+    assert_eq!(
+        interp.eval_str_compiled("(llm/cassette-save)").unwrap(),
+        sema_core::Value::bool(false),
+        "ambient baseline cassette must stay ejected in subsequent evaluations"
+    );
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn with_cassette_and_spawned_child_load_do_not_clobber_session_cassette() {
+    let session_path = tape_path("session-keep");
+    let override_path = tape_path("override-keep");
+    let inner_path = tape_path("inner-keep");
+    let child_path = tape_path("child-keep");
+    for p in [&session_path, &override_path, &inner_path, &child_path] {
+        let _ = std::fs::remove_file(p);
+    }
+
+    // Record four distinct tapes.
+    for (p, prompt, reply) in [
+        (&session_path, "p-session", "session-ans"),
+        (&override_path, "p-override", "override-ans"),
+        (&inner_path, "p-inner", "inner-ans"),
+        (&child_path, "p-child", "child-ans"),
+    ] {
+        let fake = FakeProvider::builder("fake")
+            .model("m")
+            .reply(reply)
+            .build();
+        run(
+            &format!(
+                r#"(llm/with-cassette "{}" {{:mode :record}}
+                     (fn () (llm/complete "{}" {{:model "m"}})))"#,
+                sema_path(p),
+                prompt
+            ),
+            fake,
+        )
+        .expect("record fixture");
+    }
+
+    let interp = Interpreter::new();
+    reset_runtime_state();
+    register_test_provider(Box::new(
+        FakeProvider::builder("fake")
+            .model("m")
+            .error(sema_llm::types::LlmError::Api {
+                status: 500,
+                message: "provider must not be called".into(),
+            })
+            .build(),
+    ));
+
+    // Load session cassette at top level.
+    interp
+        .eval_str_compiled(&format!(
+            r#"(llm/cassette-load "{}" {{:mode :replay}})"#,
+            sema_path(&session_path)
+        ))
+        .expect("load session cassette");
+
+    // Lexical with-cassette (even containing a nested cassette-load) must not
+    // overwrite the session cassette.
+    let inner = interp
+        .eval_str_compiled(&format!(
+            r#"(llm/with-cassette "{}" {{:mode :replay}}
+                 (fn ()
+                   (llm/cassette-load "{}" {{:mode :replay}})
+                   (llm/complete "p-inner" {{:model "m"}})))"#,
+            sema_path(&override_path),
+            sema_path(&inner_path)
+        ))
+        .expect("inner override replays");
+    assert_eq!(inner.as_str(), Some("inner-ans"));
+
+    // Session cassette is intact in the next evaluation.
+    let session1 = interp
+        .eval_str_compiled(r#"(llm/complete "p-session" {:model "m"})"#)
+        .expect("session cassette intact after with-cassette");
+    assert_eq!(session1.as_str(), Some("session-ans"));
+
+    // A failing with-cassette leaves the session cassette intact.
+    let _ = interp
+        .eval_str_compiled(&format!(
+            r#"(llm/with-cassette "{}" {{:mode :replay}} (fn () (error "boom")))"#,
+            sema_path(&override_path)
+        ))
+        .expect_err("expected failure");
+    let session2 = interp
+        .eval_str_compiled(r#"(llm/complete "p-session" {:model "m"})"#)
+        .expect("session cassette intact after failed with-cassette");
+    assert_eq!(session2.as_str(), Some("session-ans"));
+
+    // A spawned child calling cassette-load does not mutate the root or session cassette.
+    let child = interp
+        .eval_str_compiled(&format!(
+            r#"(async/await
+                 (async/spawn
+                   (fn ()
+                     (llm/cassette-load "{}" {{:mode :replay}})
+                     (llm/complete "p-child" {{:model "m"}}))))"#,
+            sema_path(&child_path)
+        ))
+        .expect("child replays its own tape");
+    assert_eq!(child.as_str(), Some("child-ans"));
+    let session3 = interp
+        .eval_str_compiled(r#"(llm/complete "p-session" {:model "m"})"#)
+        .expect("session cassette intact after child cassette-load");
+    assert_eq!(session3.as_str(), Some("session-ans"));
+
+    for p in [&session_path, &override_path, &inner_path, &child_path] {
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+#[test]
+fn interpreter_drop_flushes_dirty_loaded_cassette_without_explicit_save() {
+    let path = tape_path("drop-flush");
+    let _ = std::fs::remove_file(&path);
+
+    {
+        let interp = Interpreter::new();
+        reset_runtime_state();
+        register_test_provider(Box::new(
+            FakeProvider::builder("fake")
+                .model("m")
+                .reply("flushed-on-drop")
+                .build(),
+        ));
+        interp
+            .eval_str_compiled(&format!(
+                r#"(llm/cassette-load "{}" {{:mode :record}})"#,
+                sema_path(&path)
+            ))
+            .expect("load cassette");
+        let ans = interp
+            .eval_str_compiled(r#"(llm/complete "drop-prompt" {:model "m"})"#)
+            .expect("record completion");
+        assert_eq!(ans.as_str(), Some("flushed-on-drop"));
+        // Drop `interp` without calling `(llm/cassette-save)`.
+    }
+
+    let replay_fake = FakeProvider::builder("fake")
+        .model("m")
+        .error(sema_llm::types::LlmError::Api {
+            status: 500,
+            message: "provider must not be called".into(),
+        })
+        .build();
+    let replayed = run(
+        &format!(
+            r#"(llm/with-cassette "{}" {{:mode :replay}}
+                 (fn () (llm/complete "drop-prompt" {{:model "m"}})))"#,
+            sema_path(&path)
+        ),
+        replay_fake,
+    )
+    .expect("tape flushed on Interpreter::drop should replay offline");
+    assert_eq!(replayed.as_str(), Some("flushed-on-drop"));
+
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn imperative_budget_pricing_and_last_usage_persist_across_evaluations() {
+    let fake = FakeProvider::builder("fake")
+        .model("custom-m")
+        .reply_with_usage("ok", 1_000, 1_000)
+        .build();
+    let interp = Interpreter::new();
+    reset_runtime_state();
+    register_test_provider(Box::new(fake));
+
+    // Separate evaluations set custom pricing and a top-level budget.
+    interp
+        .eval_str_compiled(r#"(llm/set-pricing "custom-m" 1000.0 1000.0)"#)
+        .expect("set pricing");
+    interp
+        .eval_str_compiled("(llm/set-budget 5.0)")
+        .expect("set budget");
+
+    // Next evaluation makes a completion: 1000 in + 1000 out at $1000/1M = $2.00.
+    interp
+        .eval_str_compiled(r#"(llm/complete "hello" {:model "custom-m"})"#)
+        .expect("complete");
+
+    // Following evaluation observes persisted last-usage with custom pricing applied.
+    let usage = interp
+        .eval_str_compiled("(llm/last-usage)")
+        .expect("read last-usage");
+    let usage_map = usage.as_map_rc().expect("last-usage map");
+    assert_eq!(
+        usage_map
+            .get(&sema_core::Value::keyword("prompt-tokens"))
+            .and_then(|v| v.as_int()),
+        Some(1_000)
+    );
+    let cost = usage_map
+        .get(&sema_core::Value::keyword("cost-usd"))
+        .and_then(|v| v.as_float())
+        .expect("cost-usd from persisted custom pricing");
+    assert!((cost - 2.0).abs() < 1e-9, "expected $2.00 cost, got {cost}");
+
+    // Budget persists across evaluations and accumulates spend.
+    let budget = interp
+        .eval_str_compiled("(llm/budget-remaining)")
+        .expect("read budget-remaining");
+    let budget_map = budget.as_map_rc().expect("budget map");
+    assert_eq!(
+        budget_map
+            .get(&sema_core::Value::keyword("limit"))
+            .and_then(|v| v.as_float()),
+        Some(5.0)
+    );
+    let spent = budget_map
+        .get(&sema_core::Value::keyword("spent"))
+        .and_then(|v| v.as_float())
+        .expect("spent float");
+    assert!(
+        (spent - 2.0).abs() < 1e-9,
+        "expected $2.00 spent, got {spent}"
+    );
+
+    // Lexical with-budget (even with an inner set-budget) does not overwrite the session budget.
+    let inner_limit = interp
+        .eval_str_compiled(
+            "(llm/with-budget {:max-cost-usd 0.50} (fn () (llm/set-budget 0.25) (:limit (llm/budget-remaining))))",
+        )
+        .expect("inner with-budget");
+    assert_eq!(inner_limit.as_float(), Some(0.25));
+    let outer_limit = interp
+        .eval_str_compiled("(:limit (llm/budget-remaining))")
+        .expect("outer budget preserved");
+    assert_eq!(outer_limit.as_float(), Some(5.0));
+
+    // Clearing budget and resetting usage persist across evaluations.
+    interp
+        .eval_str_compiled("(llm/clear-budget)")
+        .expect("clear budget");
+    assert!(interp
+        .eval_str_compiled("(llm/budget-remaining)")
+        .expect("budget after clear")
+        .is_nil());
+    interp
+        .eval_str_compiled("(llm/reset-usage)")
+        .expect("reset usage");
+    assert!(interp
+        .eval_str_compiled("(llm/last-usage)")
+        .expect("last-usage after reset")
+        .is_nil());
+}

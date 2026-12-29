@@ -803,6 +803,69 @@ mod tests {
     }
 
     #[test]
+    fn cassette_load_persists_across_notebook_cells() {
+        use sema_llm::builtins::{register_test_provider, reset_runtime_state};
+        use sema_llm::fake::FakeProvider;
+
+        let path = std::env::temp_dir().join(format!(
+            "sema-notebook-cassette-{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let sema_tape = path.to_string_lossy().replace('\\', "/");
+
+        let mut engine = test_engine();
+        reset_runtime_state();
+        register_test_provider(Box::new(
+            FakeProvider::builder("fake")
+                .model("m")
+                .reply_with_usage("notebook-answer", 12, 8)
+                .build(),
+        ));
+
+        let (_, load_res) = engine
+            .create_and_eval(&format!(
+                r#"(llm/cassette-load "{sema_tape}" {{:mode :auto}})"#
+            ))
+            .unwrap();
+        assert_eq!(load_res.output.output_type, OutputType::Value);
+
+        let (_, complete_res) = engine
+            .create_and_eval(r#"(llm/complete "summarize sema" {:model "m"})"#)
+            .unwrap();
+        assert_eq!(complete_res.output.display, "\"notebook-answer\"");
+
+        let (_, save_res) = engine.create_and_eval("(llm/cassette-save)").unwrap();
+        assert_eq!(save_res.output.display, "#t");
+
+        // Reset kernel and replay offline across separate cells with a failing provider.
+        engine.reset();
+        register_test_provider(Box::new(
+            FakeProvider::builder("fake")
+                .model("m")
+                .error(sema_llm::types::LlmError::Api {
+                    status: 500,
+                    message: "provider must not be called on replay".into(),
+                })
+                .build(),
+        ));
+
+        let (_, replay_load) = engine
+            .create_and_eval(&format!(
+                r#"(llm/cassette-load "{sema_tape}" {{:mode :replay}})"#
+            ))
+            .unwrap();
+        assert_eq!(replay_load.output.output_type, OutputType::Value);
+
+        let (_, replay_complete) = engine
+            .create_and_eval(r#"(llm/complete "summarize sema" {:model "m"})"#)
+            .unwrap();
+        assert_eq!(replay_complete.output.display, "\"notebook-answer\"");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn eval_error_produces_error_output() {
         let mut engine = test_engine();
         let (_, result) = engine.create_and_eval("(undefined-fn)").unwrap();

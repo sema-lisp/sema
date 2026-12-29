@@ -797,12 +797,53 @@ fn cache_and_cassette_do_no_filesystem_io_on_the_quantum() {
         ))
         .expect("cache + cassette workload runs under the runtime");
 
+    // Imperative load -> record -> save -> eject across separate roots must also
+    // perform zero filesystem I/O on the runtime quantum.
+    let imp_cassette =
+        std::env::temp_dir().join(format!("sema-seam-imp-{}.jsonl", std::process::id()));
+    let _ = std::fs::remove_file(&imp_cassette);
+    let imp_fake = FakeProvider::builder("fake")
+        .model("fake-chat")
+        .reply("c")
+        .reply("d")
+        .build();
+    register_test_provider(Box::new(imp_fake));
+    interp
+        .eval_str_compiled(&format!(
+            r#"(llm/cassette-load "{cass}" {{:mode :record}})"#,
+            cass = sema_path(&imp_cassette)
+        ))
+        .expect("imperative cassette-load");
+    interp
+        .eval_str_compiled(&format!(
+            r#"(llm/complete "{prompt}-imp-1" {{:model "fake-chat"}})"#
+        ))
+        .expect("imperative record 1");
+    assert_eq!(
+        interp
+            .eval_str_compiled("(llm/cassette-save)")
+            .expect("imperative save"),
+        sema_core::Value::bool(true)
+    );
+    interp
+        .eval_str_compiled(&format!(
+            r#"(llm/complete "{prompt}-imp-2" {{:model "fake-chat"}})"#
+        ))
+        .expect("imperative record 2");
+    assert_eq!(
+        interp
+            .eval_str_compiled("(llm/cassette-eject)")
+            .expect("imperative eject"),
+        sema_core::Value::bool(true)
+    );
+
     assert_eq!(
         quantum_fs_calls(),
         0,
         "cache/cassette filesystem I/O must never run on the runtime quantum"
     );
     let _ = std::fs::remove_file(&cassette);
+    let _ = std::fs::remove_file(&imp_cassette);
 }
 
 /// Custom pricing is TASK-SNAPSHOT config (C4): it is parked onto a suspended task via

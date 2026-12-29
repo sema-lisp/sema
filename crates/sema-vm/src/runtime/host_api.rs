@@ -212,7 +212,7 @@ impl Runtime {
             TaskPayload::Vm,
             Some(vm),
             Some(ReturnOwner::Root),
-            TaskScopes::capture_current(),
+            TaskScopes::capture_for_root(),
         )
     }
 

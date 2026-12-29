@@ -102,9 +102,12 @@ notebook — use the imperative trio:
 (llm/cassette-eject)   ; write the tape and turn it back off
 ```
 
-`llm/cassette-load` affects subsequent calls in the current evaluation. Tasks spawned
-after the load inherit the cassette; tasks already spawned keep the scope they captured.
-Ejecting removes the cassette from the current scope but does not detach it from those
+At top level, `llm/cassette-load` affects subsequent calls in the current evaluation and
+persists across later REPL inputs and notebook cells once the evaluation finishes. Calls
+inside `llm/with-cassette` or inside a spawned task remain local to that block or task.
+Tasks spawned after the load inherit the cassette; tasks already spawned keep the scope
+they captured. Ejecting removes the cassette from the current scope (and from subsequent
+REPL inputs and notebook cells when called at top level) without detaching it from those
 existing tasks.
 
 ### Forcing replay across a whole run (CI)

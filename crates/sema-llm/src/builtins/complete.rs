@@ -479,6 +479,10 @@ pub(super) const CACHE_PEEK_COMPLETION_KIND: u64 = 0x6361_6368; // "cach"
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const CASSETTE_LOAD_COMPLETION_KIND: u64 = 0x6373_6c64; // "csld"
 
+/// Completion-kind tag for an offloaded cassette tape SAVE (disk append).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const CASSETTE_SAVE_COMPLETION_KIND: u64 = 0x6373_7376; // "cssv"
+
 /// True when a provider call must offload and suspend on the unified runtime's
 /// External wait. Root-main and spawned tasks obey the same boundary.
 #[cfg(not(target_arch = "wasm32"))]
@@ -1152,6 +1156,104 @@ pub(super) fn suspend_cassette_load(
             mode,
             then,
         }),
+    }))
+}
+
+/// Continuation for an offloaded cassette tape SAVE (`llm/cassette-save` or
+/// `llm/cassette-eject`). Returns `#t` once the blocking disk append completes.
+#[cfg(not(target_arch = "wasm32"))]
+struct CassetteSaveContinuation {
+    op: &'static str,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl sema_core::runtime::Trace for CassetteSaveContinuation {
+    fn trace(&self, _sink: &mut dyn FnMut(sema_core::cycle::GcEdge<'_>)) -> bool {
+        true
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl sema_core::runtime::NativeContinuation for CassetteSaveContinuation {
+    fn resume(
+        self: Box<Self>,
+        _context: &mut sema_core::runtime::NativeCallContext<'_>,
+        input: sema_core::runtime::ResumeInput,
+    ) -> sema_core::runtime::NativeResult {
+        use sema_core::runtime::{NativeOutcome, ResumeInput};
+        match input {
+            ResumeInput::Returned(value) => Ok(NativeOutcome::Return(value)),
+            ResumeInput::Failed(error) => Err(error),
+            ResumeInput::Cancelled(reason) => Err(SemaError::eval(format!(
+                "{} was cancelled ({reason:?})",
+                self.op
+            ))),
+            ResumeInput::Runtime(_) => Err(SemaError::eval(format!(
+                "{} received an unexpected runtime response",
+                self.op
+            ))),
+        }
+    }
+}
+
+/// Decoder for an offloaded cassette tape SAVE: checks the `std::io::Result<()>`
+/// returned by the blocking append and produces `#t` on success.
+#[cfg(not(target_arch = "wasm32"))]
+struct CassetteSaveDecoder {
+    op: &'static str,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl sema_core::runtime::Trace for CassetteSaveDecoder {
+    fn trace(&self, _sink: &mut dyn FnMut(sema_core::cycle::GcEdge<'_>)) -> bool {
+        true
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl sema_core::runtime::CompletionDecoder for CassetteSaveDecoder {
+    fn decode(
+        self: Box<Self>,
+        _context: &mut sema_core::runtime::NativeCallContext<'_>,
+        result: Result<sema_core::runtime::SendPayload, sema_core::runtime::ExternalFailure>,
+    ) -> sema_core::runtime::DecodedCompletion {
+        let payload = result
+            .map_err(|failure| SemaError::eval(format!("{}: {}", self.op, failure.message())))?;
+        let save_result = sema_core::runtime::downcast_send_payload::<std::io::Result<()>>(
+            payload,
+            "cassette-save",
+        )
+        .map_err(|failure| SemaError::eval(format!("{}: {}", self.op, failure.message())))?;
+        save_result.map_err(|err| SemaError::eval(format!("{}: {err}", self.op)))?;
+        Ok(Value::bool(true))
+    }
+}
+
+/// Suspend on an offloaded cassette tape SAVE (blocking disk append) so the
+/// quantum never touches the filesystem and the file is durable before the
+/// builtin returns `#t`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn suspend_cassette_save(
+    path: std::path::PathBuf,
+    encoded: String,
+    op: &'static str,
+) -> sema_core::runtime::NativeResult {
+    use sema_core::runtime::{
+        CompletionKind, InterruptibleResource, NativeOutcome, NativeSuspend,
+        PreparedExternalOperation, SendPayload, WaitKind,
+    };
+    let kind = CompletionKind::try_from_raw(CASSETTE_SAVE_COMPLETION_KIND)
+        .expect("cassette save kind is nonzero");
+    let resource = InterruptibleResource::new(op, Box::new(CompleteNoopCancelHook));
+    let prepared = PreparedExternalOperation::interruptible_blocking(
+        kind,
+        Box::new(CassetteSaveDecoder { op }),
+        resource,
+        move || Ok(Box::new(crate::cassette::append_ndjson(&path, &encoded)) as SendPayload),
+    );
+    Ok(NativeOutcome::Suspend(NativeSuspend {
+        wait: WaitKind::External(Box::new(prepared)),
+        continuation: Box::new(CassetteSaveContinuation { op }),
     }))
 }
 

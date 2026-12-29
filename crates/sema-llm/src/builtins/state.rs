@@ -134,6 +134,8 @@ pub fn reset_runtime_state() {
     RATE_LIMIT_RPS.with(|r| r.set(None));
     RATE_LIMIT_LAST.with(|r| *r.borrow_mut() = None);
     install_cassette_scope(None);
+    CASSETTE_SCOPE_DEPTH.with(|d| d.set(0));
+    PENDING_ROOT_MUTATIONS.with(|m| *m.borrow_mut() = RootLlmMutations::default());
     ACTIVE_POLICIES.with(|policies| policies.borrow_mut().clear());
     POLICY_BYPASS.with(|bypass| bypass.borrow_mut().clear());
     POLICY_AGENT_ID.with(|agent| *agent.borrow_mut() = None);

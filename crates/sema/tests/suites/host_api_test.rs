@@ -172,6 +172,65 @@ fn independently_submitted_roots_isolate_llm_scopes() {
     );
 }
 
+/// Top-level imperative LLM changes (`llm/set-budget`) stay isolated from
+/// concurrently running roots while pending, publish to ambient state when the
+/// root settles, and are not polluted by a cancelled lexical `llm/with-budget`.
+#[test]
+fn concurrent_roots_isolate_imperative_budget_until_settlement() {
+    let interp = Interpreter::new();
+    let root_a = interp
+        .submit_str(
+            r#"
+            (llm/set-budget 9.0)
+            (async/sleep 30)
+            (:limit (llm/budget-remaining))
+            "#,
+            RootOptions::default(),
+        )
+        .expect("root A submits");
+    let root_b = interp
+        .submit_str("(llm/budget-remaining)", RootOptions::default())
+        .expect("root B submits");
+
+    // Root B finishes while Root A is still sleeping; Root B must not observe
+    // Root A's unpublished budget.
+    let b = interp
+        .drive_until_settled(&root_b)
+        .expect("root B settles before root A");
+    assert!(
+        b.is_nil(),
+        "concurrent root B saw root A's unpublished budget: {b}"
+    );
+
+    let a = interp.drive_until_settled(&root_a).expect("root A settles");
+    assert_eq!(a.as_float(), Some(9.0));
+
+    // After Root A settles, a new root inherits the published budget.
+    let root_c = interp
+        .submit_str("(:limit (llm/budget-remaining))", RootOptions::default())
+        .expect("root C submits");
+    let c = interp.drive_until_settled(&root_c).expect("root C settles");
+    assert_eq!(c.as_float(), Some(9.0));
+
+    // Cancelling a root parked inside `llm/with-budget` must not overwrite the
+    // published session budget.
+    let root_d = interp
+        .submit_str(
+            r#"(llm/with-budget {:max-cost-usd 1.0} (fn () (async/sleep 5000)))"#,
+            RootOptions::default(),
+        )
+        .expect("root D submits");
+    interp.drive_turn().expect("root D enters with-budget");
+    assert!(root_d.cancel(sema_core::runtime::CancelReason::Explicit));
+    let _ = interp.drive_until_settled(&root_d);
+
+    let root_e = interp
+        .submit_str("(:limit (llm/budget-remaining))", RootOptions::default())
+        .expect("root E submits");
+    let e = interp.drive_until_settled(&root_e).expect("root E settles");
+    assert_eq!(e.as_float(), Some(9.0));
+}
+
 /// submit -> drive_turn loop -> poll_result -> shutdown report counts.
 #[test]
 fn lifecycle_submit_drive_turn_poll_shutdown() {

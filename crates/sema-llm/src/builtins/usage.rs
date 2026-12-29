@@ -238,6 +238,7 @@ pub(super) fn track_usage(billable: &BillableUsage) -> Result<(), SemaError> {
     let total_tokens = (usage.prompt_tokens + usage.completion_tokens) as u64;
 
     LAST_USAGE.with(|u| *u.borrow_mut() = Some(usage.clone()));
+    record_root_last_usage(Some(usage.clone()));
     // Fold into the active per-task leaf accumulator for the workflow runtime. SUMS
     // every round of a multi-round tool loop; cache hits (all-zero) don't bump `calls`.
     // The runtime decoder captures the leaf's own frame Rc and folds there instead, so it
@@ -339,25 +340,60 @@ pub(super) fn charge_budget_frame(
     Ok(())
 }
 
-/// Set a cost budget limit for LLM calls (non-scoped API; mutates the active frame).
+/// Set a cost budget limit for LLM calls (non-scoped API).
+/// At top level (outside `llm/with-budget`), replaces `ACTIVE_BUDGET` with a
+/// fresh `Rc` so concurrent roots sharing a prior ambient frame are unaffected,
+/// and records the new frame for root-settlement publication.
 pub fn set_budget(max_cost_usd: f64) {
-    let frame = ensure_active_budget();
-    let mut f = frame.borrow_mut();
-    f.cost_limit = Some(max_cost_usd);
-    f.cost_spent = 0.0;
+    if BUDGET_STACK.with(|s| s.borrow().is_empty()) {
+        let mut next = active_budget()
+            .map(|existing| existing.borrow().clone())
+            .unwrap_or_default();
+        next.cost_limit = Some(max_cost_usd);
+        next.cost_spent = 0.0;
+        let frame = Rc::new(RefCell::new(next));
+        ACTIVE_BUDGET.with(|b| *b.borrow_mut() = Some(Rc::clone(&frame)));
+        record_root_budget(Some(frame));
+    } else {
+        let frame = ensure_active_budget();
+        let mut f = frame.borrow_mut();
+        f.cost_limit = Some(max_cost_usd);
+        f.cost_spent = 0.0;
+    }
 }
 
-/// Set a token budget limit for LLM calls (non-scoped API; mutates the active frame).
+/// Set a token budget limit for LLM calls (non-scoped API).
+/// At top level (outside `llm/with-budget`), replaces `ACTIVE_BUDGET` with a
+/// fresh `Rc` and records it for root-settlement publication.
 pub fn set_token_budget(max_tokens: u64) {
-    let frame = ensure_active_budget();
-    let mut f = frame.borrow_mut();
-    f.token_limit = Some(max_tokens);
-    f.tokens_spent = 0;
+    if BUDGET_STACK.with(|s| s.borrow().is_empty()) {
+        let mut next = active_budget()
+            .map(|existing| existing.borrow().clone())
+            .unwrap_or_default();
+        next.token_limit = Some(max_tokens);
+        next.tokens_spent = 0;
+        let frame = Rc::new(RefCell::new(next));
+        ACTIVE_BUDGET.with(|b| *b.borrow_mut() = Some(Rc::clone(&frame)));
+        record_root_budget(Some(frame));
+    } else {
+        let frame = ensure_active_budget();
+        let mut f = frame.borrow_mut();
+        f.token_limit = Some(max_tokens);
+        f.tokens_spent = 0;
+    }
 }
 
-/// Clear the budget limits on the active frame.
+/// Clear the active budget. At top level (outside `llm/with-budget`), detaches
+/// `ACTIVE_BUDGET` and records the removal for root-settlement publication so
+/// already-spawned tasks keep their captured frame while later roots run
+/// unbudgeted.
 pub fn clear_budget() {
-    if let Some(frame) = active_budget() {
+    if BUDGET_STACK.with(|s| s.borrow().is_empty()) {
+        let had_budget = ACTIVE_BUDGET.with(|b| b.borrow_mut().take().is_some());
+        if had_budget {
+            record_root_budget(None);
+        }
+    } else if let Some(frame) = active_budget() {
         let mut f = frame.borrow_mut();
         f.cost_limit = None;
         f.token_limit = None;
@@ -466,12 +502,14 @@ pub(super) fn register(env: &Env) {
         let input_cost = args.float_at(1, "llm/set-pricing")?;
         let output_cost = args.float_at(2, "llm/set-pricing")?;
         pricing::set_custom_pricing(model_pattern, input_cost, output_cost);
+        record_root_pricing(model_pattern, input_cost, output_cost);
         Ok(Value::nil())
     });
 
     register_fn(env, "llm/reset-usage", |_args| {
         SESSION_USAGE.with(|u| *u.borrow_mut() = Usage::default());
         LAST_USAGE.with(|u| *u.borrow_mut() = None);
+        record_root_last_usage(None);
         SESSION_COST.with(|sc| *sc.borrow_mut() = 0.0);
         Ok(Value::nil())
     });

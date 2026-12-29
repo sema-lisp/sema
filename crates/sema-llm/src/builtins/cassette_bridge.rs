@@ -42,11 +42,13 @@ pub(super) fn install_loaded_cassette(cassette: crate::cassette::Cassette) -> Bo
     let active = cassette_scope(cassette);
     let prev_cassette = install_cassette_scope(Some(Rc::clone(&active)));
     let prev_cache = CACHE_ENABLED.with(|c| c.replace(false));
+    CASSETTE_SCOPE_DEPTH.with(|d| d.set(d.get() + 1));
     Box::new(move || {
         {
             let mut guard = active.borrow_mut();
             persist_cassette_off_quantum(&mut guard);
         }
+        CASSETTE_SCOPE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         install_cassette_scope(prev_cassette);
         CACHE_ENABLED.with(|c| c.set(prev_cache));
     })
@@ -215,10 +217,74 @@ pub(super) fn mcp_cassette_decide(
     })
 }
 
+/// Runtime-ABI arm of `llm/cassette-save`: render any pending entries on the
+/// VM thread and suspend on a blocking-tier append so the file is on disk
+/// before `#t` is returned (without touching the filesystem on the quantum).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn cassette_save_runtime(_args: &[Value]) -> sema_core::runtime::NativeResult {
+    use sema_core::runtime::NativeOutcome;
+    let Some(scope) = current_cassette_scope() else {
+        return Ok(NativeOutcome::Return(Value::bool(false)));
+    };
+    let pending = scope.borrow_mut().take_pending_append();
+    match pending {
+        Some((path, encoded)) => suspend_cassette_save(path, encoded, "llm/cassette-save"),
+        None => Ok(NativeOutcome::Return(Value::bool(true))),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn cassette_save_runtime(_args: &[Value]) -> sema_core::runtime::NativeResult {
+    use sema_core::runtime::NativeOutcome;
+    match current_cassette_scope() {
+        Some(scope) => {
+            scope
+                .borrow_mut()
+                .save()
+                .map_err(|err| SemaError::eval(format!("llm/cassette-save: {err}")))?;
+            Ok(NativeOutcome::Return(Value::bool(true)))
+        }
+        None => Ok(NativeOutcome::Return(Value::bool(false))),
+    }
+}
+
+/// Runtime-ABI arm of `llm/cassette-eject`: detach the cassette from this
+/// scope, record the ejection for root settlement, and suspend on a
+/// blocking-tier append for any pending entries so the file is durable before
+/// `#t` is returned.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn cassette_eject_runtime(_args: &[Value]) -> sema_core::runtime::NativeResult {
+    use sema_core::runtime::NativeOutcome;
+    let Some(scope) = install_cassette_scope(None) else {
+        return Ok(NativeOutcome::Return(Value::bool(false)));
+    };
+    record_root_cassette(None);
+    let pending = scope.borrow_mut().take_pending_append();
+    drop(scope);
+    match pending {
+        Some((path, encoded)) => suspend_cassette_save(path, encoded, "llm/cassette-eject"),
+        None => Ok(NativeOutcome::Return(Value::bool(true))),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn cassette_eject_runtime(_args: &[Value]) -> sema_core::runtime::NativeResult {
+    use sema_core::runtime::NativeOutcome;
+    if let Some(mut cass) = take_cassette() {
+        cass.save()
+            .map_err(|err| SemaError::eval(format!("llm/cassette-eject: {err}")))?;
+        Ok(NativeOutcome::Return(Value::bool(true)))
+    } else {
+        Ok(NativeOutcome::Return(Value::bool(false)))
+    }
+}
+
 /// Install a cassette in the current ambient LLM scope. Tasks spawned afterward
 /// inherit it; the `SEMA_LLM_CASSETTE` path uses the same baseline.
 pub fn install_cassette(cassette: crate::cassette::Cassette) {
-    install_cassette_scope(Some(cassette_scope(cassette)));
+    let scope = cassette_scope(cassette);
+    install_cassette_scope(Some(Rc::clone(&scope)));
+    record_root_cassette(Some(scope));
 }
 
 /// Remove the cassette from the current ambient scope and return an owned
@@ -226,6 +292,7 @@ pub fn install_cassette(cassette: crate::cassette::Cassette) {
 /// recordings when its final owner is dropped.
 pub fn take_cassette() -> Option<crate::cassette::Cassette> {
     let scope = install_cassette_scope(None)?;
+    record_root_cassette(None);
     match Rc::try_unwrap(scope) {
         Ok(mut state) => state.cassette.get_mut().take(),
         Err(scope) => {
@@ -233,6 +300,20 @@ pub fn take_cassette() -> Option<crate::cassette::Cassette> {
             persist_cassette_off_quantum(&mut active);
             let cassette = active.clone();
             Some(cassette)
+        }
+    }
+}
+
+/// Flush pending entries from the ambient cassette (if any) without ejecting
+/// it. Called on `Interpreter::drop` so recordings made under `llm/cassette-load`
+/// or `SEMA_LLM_CASSETTE` are persisted even when the program exits without
+/// calling `llm/cassette-save`.
+pub fn flush_ambient_cassette() {
+    if let Some(scope) = current_cassette_scope() {
+        if let Ok(mut guard) = scope.cassette.try_borrow_mut() {
+            if let Some(cassette) = guard.as_mut() {
+                persist_cassette_off_quantum(cassette);
+            }
         }
     }
 }
@@ -258,10 +339,12 @@ pub(super) fn register(env: &Env) {
         )),
     );
 
-    // (llm/cassette-load "path" [{:mode :replay}]) — install in the current ambient
-    // scope. Tasks spawned afterward inherit this cassette; tasks that already exist
-    // retain the scope they captured at spawn time. The tape load offloads off the
-    // quantum under the runtime.
+    // (llm/cassette-load "path" [{:mode :replay}]) — install in the current scope.
+    // At top level of a root evaluation, the loaded cassette is published to the
+    // session when the root settles so later REPL turns and notebook cells inherit
+    // it. Tasks spawned afterward inherit it; tasks that already exist retain the
+    // scope they captured at spawn time. The tape load offloads off the quantum
+    // under the runtime.
     env.set(
         sema_core::intern("llm/cassette-load"),
         Value::native_fn(NativeFn::with_ctx_runtime(
@@ -276,27 +359,44 @@ pub(super) fn register(env: &Env) {
         )),
     );
 
-    register_fn(env, "llm/cassette-save", |_args| {
-        // Flush the active tape OFF the quantum (best-effort under the runtime; the
-        // in-memory tape is authoritative, disk persistence is best-effort).
-        match current_cassette_scope() {
-            Some(scope) => {
-                let mut guard = scope.borrow_mut();
-                persist_cassette_off_quantum(&mut guard);
-                Ok(Value::bool(true))
-            }
-            None => Ok(Value::bool(false)),
-        }
-    });
+    // (llm/cassette-save) — flush pending tape entries off the quantum and wait
+    // for the blocking append to finish before returning `#t`.
+    env.set(
+        sema_core::intern("llm/cassette-save"),
+        Value::native_fn(NativeFn::with_ctx_runtime(
+            "llm/cassette-save",
+            |_ctx, _args| match current_cassette_scope() {
+                Some(scope) => {
+                    scope
+                        .borrow_mut()
+                        .save()
+                        .map_err(|err| SemaError::eval(format!("llm/cassette-save: {err}")))?;
+                    Ok(Value::bool(true))
+                }
+                None => Ok(Value::bool(false)),
+            },
+            |_native_ctx, args| cassette_save_runtime(args),
+        )),
+    );
 
-    register_fn(env, "llm/cassette-eject", |_args| {
-        if let Some(mut cass) = take_cassette() {
-            persist_cassette_off_quantum(&mut cass);
-            Ok(Value::bool(true))
-        } else {
-            Ok(Value::bool(false))
-        }
-    });
+    // (llm/cassette-eject) — detach the active cassette and flush pending entries
+    // durably off the quantum before returning `#t`.
+    env.set(
+        sema_core::intern("llm/cassette-eject"),
+        Value::native_fn(NativeFn::with_ctx_runtime(
+            "llm/cassette-eject",
+            |_ctx, _args| {
+                if let Some(mut cass) = take_cassette() {
+                    cass.save()
+                        .map_err(|err| SemaError::eval(format!("llm/cassette-eject: {err}")))?;
+                    Ok(Value::bool(true))
+                } else {
+                    Ok(Value::bool(false))
+                }
+            },
+            |_native_ctx, args| cassette_eject_runtime(args),
+        )),
+    );
 
     // --- Fallback provider builtins ---
 }

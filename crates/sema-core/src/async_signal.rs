@@ -16,6 +16,11 @@ thread_local! {
     /// this to decide between raising a "cannot suspend here" error and
     /// running synchronously.
     static IN_RUNTIME_QUANTUM: Cell<bool> = const { Cell::new(false) };
+    /// Nesting depth of active `TaskScopeSwap` guards on this thread. Nonzero
+    /// whenever a runtime task is executing (VM quantum, direct native call,
+    /// HOF callback, or continuation resume), including when the empty-scope
+    /// fast path skipped a swap. Zero for direct host calls outside any task.
+    static TASK_SCOPE_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
 // ── Runtime-quantum flag ────────────────────────────────────────
@@ -31,6 +36,39 @@ pub fn in_runtime_quantum() -> bool {
 /// Called only by the runtime's `RuntimeQuantumGuard` (enter/drop).
 pub fn set_runtime_quantum(val: bool) {
     IN_RUNTIME_QUANTUM.with(|c| c.set(val));
+}
+
+/// True while a runtime task's dynamic scopes are installed on this thread
+/// (including when the empty-scope fast path skipped a literal swap). Direct
+/// host calls outside any runtime task see `false` and mutate ambient state
+/// directly.
+pub fn in_task_scope() -> bool {
+    TASK_SCOPE_DEPTH.with(|d| d.get() > 0)
+}
+
+/// Enter one task-scope frame. Paired with [`leave_task_scope`] by
+/// `TaskScopeSwap`.
+pub fn enter_task_scope() {
+    TASK_SCOPE_DEPTH.with(|d| {
+        d.set(
+            d.get()
+                .checked_add(1)
+                .expect("task scope nesting depth overflow"),
+        )
+    });
+}
+
+/// Leave one task-scope frame. Paired with [`enter_task_scope`] by
+/// `TaskScopeSwap`.
+pub fn leave_task_scope() {
+    TASK_SCOPE_DEPTH.with(|d| {
+        let depth = d.get();
+        debug_assert!(
+            depth > 0,
+            "leave_task_scope called without matching enter_task_scope"
+        );
+        d.set(depth.saturating_sub(1));
+    });
 }
 
 // ── Task-reaped callback ────────────────────────────────────────
@@ -367,13 +405,18 @@ pub type LlmScopeIsEmptyFn = fn(&Box<dyn Any>) -> bool;
 /// Peek (no mutation, no allocation) whether the CURRENT thread's LLM dynamic
 /// scope is empty/default, without taking or boxing it.
 pub type LlmScopeAmbientEmptyFn = fn() -> bool;
+/// Publish a settled root task's recorded top-level imperative LLM mutations
+/// back to the ambient thread-locals.
+pub type LlmScopePublishFn = fn(&mut Box<dyn Any>);
 
 thread_local! {
     static LLM_SCOPE_CAPTURE_CALLBACK: Cell<Option<LlmScopeCaptureFn>> = const { Cell::new(None) };
+    static LLM_SCOPE_ROOT_CAPTURE_CALLBACK: Cell<Option<LlmScopeCaptureFn>> = const { Cell::new(None) };
     static LLM_SCOPE_TAKE_CALLBACK: Cell<Option<LlmScopeTakeFn>> = const { Cell::new(None) };
     static LLM_SCOPE_INSTALL_CALLBACK: Cell<Option<LlmScopeInstallFn>> = const { Cell::new(None) };
     static LLM_SCOPE_IS_EMPTY_CALLBACK: Cell<Option<LlmScopeIsEmptyFn>> = const { Cell::new(None) };
     static LLM_SCOPE_AMBIENT_EMPTY_CALLBACK: Cell<Option<LlmScopeAmbientEmptyFn>> = const { Cell::new(None) };
+    static LLM_SCOPE_PUBLISH_CALLBACK: Cell<Option<LlmScopePublishFn>> = const { Cell::new(None) };
 }
 
 /// Register the per-task LLM dynamic-scope callbacks. Called once at startup by
@@ -396,6 +439,17 @@ pub fn set_llm_scope_empty_callbacks(
 ) {
     LLM_SCOPE_IS_EMPTY_CALLBACK.with(|cb| cb.set(Some(is_empty)));
     LLM_SCOPE_AMBIENT_EMPTY_CALLBACK.with(|cb| cb.set(Some(ambient_empty)));
+}
+
+/// Register the root-specific LLM scope capture and settlement-publication
+/// callbacks. Called once at startup by `sema-llm` alongside
+/// [`set_llm_scope_task_callbacks`].
+pub fn set_llm_scope_root_callbacks(
+    capture_root: LlmScopeCaptureFn,
+    publish_root: LlmScopePublishFn,
+) {
+    LLM_SCOPE_ROOT_CAPTURE_CALLBACK.with(|cb| cb.set(Some(capture_root)));
+    LLM_SCOPE_PUBLISH_CALLBACK.with(|cb| cb.set(Some(publish_root)));
 }
 
 /// Whether a captured LLM dynamic scope is empty (no cache/budget/cassette/tags
@@ -421,6 +475,24 @@ pub fn current_llm_scope_boxed() -> Box<dyn Any> {
     match LLM_SCOPE_CAPTURE_CALLBACK.with(|cb| cb.get()) {
         Some(f) => f(),
         None => Box::new(()),
+    }
+}
+
+/// Capture the ambient LLM dynamic scope to seed a newly submitted root task.
+/// Falls back to [`current_llm_scope_boxed`] when no root-specific callback is
+/// registered.
+pub fn current_llm_root_scope_boxed() -> Box<dyn Any> {
+    match LLM_SCOPE_ROOT_CAPTURE_CALLBACK.with(|cb| cb.get()) {
+        Some(f) => f(),
+        None => current_llm_scope_boxed(),
+    }
+}
+
+/// Publish a settled root task's top-level imperative LLM mutations back to the
+/// ambient thread-locals. No-op when no callback is registered.
+pub fn publish_root_llm_scope(ctx: &mut Box<dyn Any>) {
+    if let Some(f) = LLM_SCOPE_PUBLISH_CALLBACK.with(|cb| cb.get()) {
+        f(ctx);
     }
 }
 

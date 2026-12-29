@@ -144,6 +144,7 @@ use usage::*;
 
 pub use agent::agent_runs_len;
 pub use agent::stream_runs_len;
+pub use cassette_bridge::flush_ambient_cassette;
 pub use cassette_bridge::install_cassette;
 pub use cassette_bridge::take_cassette;
 pub use complete::set_network_max_retries;

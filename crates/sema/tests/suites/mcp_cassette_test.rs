@@ -912,3 +912,76 @@ fn notebook_engine_with_mcp_factory_records_resets_and_replays_offline() {
 
     let _ = std::fs::remove_dir_all(tape.parent().unwrap());
 }
+
+#[test]
+fn notebook_setup_cell_cassette_load_records_and_replays_mcp_across_cells() {
+    let tape = tape_path();
+    let (server, port) = start_http_auth_server();
+    let url = format!("http://127.0.0.1:{port}/mcp");
+
+    let factory: sema_notebook::InterpreterFactory = std::sync::Arc::new(|| {
+        let sandbox = Sandbox::allow_all();
+        let interpreter = sema_eval::Interpreter::new_with_sandbox(&sandbox);
+        sema_mcp::register_mcp_builtins(&interpreter.global_env, &sandbox);
+        interpreter
+    });
+
+    let mut nb = sema_notebook::Notebook::new("MCP Setup Cell Cassette Test");
+    let c1 = nb.add_code_cell(&format!(
+        r#"(llm/cassette-load "{tape}" {{:mode :auto}})"#,
+        tape = sema_path(&tape)
+    ));
+    let c2 = nb.add_code_cell(&format!(
+        r#"(define s (mcp/connect {{:url "{url}"
+                                    :headers {{"Authorization" "Bearer secret-live-token-xyz"}}}}))
+           (list (length (mcp/tools s)) (mcp/call s "echo" {{:label "setup-cell"}}))"#
+    ));
+    let c3 = nb.add_code_cell("(mcp/close s) (llm/cassette-save)");
+
+    let mut engine = sema_notebook::Engine::with_factory(nb, factory);
+    assert_eq!(
+        engine
+            .eval_cell(&c1)
+            .expect("record setup cell")
+            .output
+            .output_type,
+        sema_notebook::format::OutputType::Value
+    );
+    let rec_out = engine.eval_cell(&c2).expect("record mcp cell");
+    assert_eq!(rec_out.output.display, r#"(1 "setup-cell#1")"#);
+    let save_out = engine.eval_cell(&c3).expect("save cell");
+    assert_eq!(save_out.output.display, "#t");
+
+    // Tape is durably on disk right after `(llm/cassette-save)` returns `#t`.
+    let raw_tape = std::fs::read_to_string(&tape).expect("tape saved durably");
+    assert!(raw_tape.contains("mcp-connect"));
+    assert!(raw_tape.contains("mcp-tools"));
+    assert!(raw_tape.contains("mcp-call"));
+
+    // Stop server, reset kernel, switch setup cell to :replay and drop headers.
+    drop(server);
+    engine.reset();
+    engine.notebook.cells[0].source = format!(
+        r#"(llm/cassette-load "{tape}" {{:mode :replay}})"#,
+        tape = sema_path(&tape)
+    );
+    engine.notebook.cells[1].source = format!(
+        r#"(define s (mcp/connect {{:url "{url}"}}))
+           (list (length (mcp/tools s)) (mcp/call s "echo" {{:label "setup-cell"}}))"#
+    );
+
+    assert_eq!(
+        engine
+            .eval_cell(&c1)
+            .expect("replay setup cell")
+            .output
+            .output_type,
+        sema_notebook::format::OutputType::Value
+    );
+    let rep_out = engine.eval_cell(&c2).expect("replay mcp cell");
+    assert_eq!(rep_out.output.display, r#"(1 "setup-cell#1")"#);
+    let rep_save = engine.eval_cell(&c3).expect("replay close/save cell");
+    assert_eq!(rep_save.output.display, "#t");
+
+    let _ = std::fs::remove_dir_all(tape.parent().unwrap());
+}

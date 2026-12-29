@@ -176,6 +176,8 @@ impl Drop for Interpreter {
             let _ = runtime.shutdown(&options);
             drop(runtime);
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        sema_llm::builtins::flush_ambient_cassette();
         // Host-resource leases belong to the interpreter lifetime, not the
         // reachability of its global env. Embedders may retain `global_env`, so
         // run each registry's weak teardown hook before clearing Value roots.
